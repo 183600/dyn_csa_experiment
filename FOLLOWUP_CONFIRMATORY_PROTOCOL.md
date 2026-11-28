@@ -1,5 +1,44 @@
 # Follow-up confirmatory study: Dynamic CSA / HCA
 
+## Additional statistical safeguards (patch)
+
+### Minimum scientifically meaningful effects
+
+Before running the power simulation or accessing the held-out test split, register
+an absolute minimum meaningful effect in pooled NLL per token for each primary
+contrast. Justify each threshold using validation-only variability,
+measurement resolution, or an independently stated domain criterion. Do not
+choose thresholds after inspecting test results. A small p-value alone does not
+establish practical importance.
+
+The `followup_power_sim.py` effect model must simulate alternatives at least as
+large as these registered thresholds. The validator binds the power artifact to
+the thresholds. If the required power cannot be reached at the declared seed
+count, increase the seed count or narrow the claim before freezing; do not lower
+the target effect or power threshold after observing confirmatory outcomes.
+
+### Units of analysis and population scope
+
+The independent resampling unit is the document. Aggregate token NLL within
+each document first, then bootstrap documents—not windows, chunks, or tokens.
+When one document contributes multiple windows, keep those windows clustered
+within that document. Report document, token, and window counts separately.
+
+The existing 64-document value is an operational minimum for the panel builder,
+not a statistical proof of population representativeness or adequate precision.
+Use the full held-out test set when feasible. Limit population claims to the
+sampled test population and report document-level uncertainty; do not infer
+general language-population validity merely from reaching 64 documents.
+
+### Separate uncertainty sources
+
+Report paired seed-level differences for training stochasticity separately
+from document-cluster bootstrap intervals for evaluation-population
+uncertainty. Never multiply seed count by document/window count to claim a
+larger independent sample. State the exact sign-flip null (sign symmetry of
+paired seed differences), show all per-seed differences, and report effect
+sizes and Holm-adjusted p-values.
+
 ## Status and scope
 
 This is a **new, independent protocol**. It does not amend `confirmation_frozen.json`,

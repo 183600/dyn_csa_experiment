@@ -90,6 +90,17 @@
     "minimum_effective_seeds": 8,
     "power_simulation_completed": false,
     "power_simulation_artifact": null,
+    "minimum_effect": {
+      "metric": "pooled_nll_per_token",
+      "absolute_delta_by_hypothesis": {
+        "dynamic_minus_fixed_within_CSA": null,
+        "dynamic_minus_fixed_within_HCA": null,
+        "HCA_minus_CSA_under_fixed_segmentation": null,
+        "attention_family_by_segmentation_interaction": null
+      },
+      "rationale": null,
+      "source": "validation-only; freeze before held-out test access"
+    },
     "target_power": 0.8,
     "stopping_rule": "single_look_fixed_n",
     "n_looks": 1,

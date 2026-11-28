@@ -60,7 +60,8 @@ REQUIRED_GATE_KEYS = (
 )
 
 
-def _power_artifact_errors(stats: dict, study_id, seeds, alpha, target_power, *,
+def _power_artifact_errors(stats: dict, study_id, seeds, alpha, target_power,
+                           minimum_effect_by_hypothesis, *,
                             repo: Path | None, manifest_dir: Path | None) -> list[str]:
     """Bind statistics.power_simulation_artifact to the design it certifies.
 
@@ -143,6 +144,35 @@ def _power_artifact_errors(stats: dict, study_id, seeds, alpha, target_power, *,
         errors.append(f"power_simulation_artifact min_power {min_power!r} does not clear "
                       f"the declared target power {target_power!r} — increase the seed "
                       f"count or revise the design, do not shrink the target")
+    # Bind the simulated alternatives to the pre-registered minimum meaningful
+    # effects. Otherwise an optimistic power artifact could certify a design
+    # using effects smaller than the claim's declared practical threshold.
+    model = payload.get("effect_model")
+    if not isinstance(model, dict):
+        errors.append("power_simulation_artifact has no effect_model")
+    elif isinstance(minimum_effect_by_hypothesis, dict):
+        dist = model.get("dist")
+        for hypothesis, minimum in minimum_effect_by_hypothesis.items():
+            if (isinstance(minimum, bool) or not isinstance(minimum, (int, float))
+                    or not math.isfinite(float(minimum)) or float(minimum) <= 0):
+                continue  # The structural validator reports the malformed threshold.
+            if dist == "normal":
+                means = model.get("mean")
+                value = means.get(hypothesis) if isinstance(means, dict) else None
+            elif dist == "bootstrap":
+                samples = model.get("observed_deltas")
+                values = samples.get(hypothesis) if isinstance(samples, dict) else None
+                value = (sum(values) / len(values)
+                         if isinstance(values, list) and values else None)
+            else:
+                value = None
+            if (isinstance(value, bool) or not isinstance(value, (int, float))
+                    or not math.isfinite(float(value))
+                    or abs(float(value)) + 1e-12 < float(minimum)):
+                errors.append(
+                    f"power_simulation_artifact alternative for {hypothesis} "
+                    f"does not reach its pre-registered minimum effect "
+                    f"({value!r} vs {minimum!r})")
     return errors
 
 
@@ -710,6 +740,32 @@ def validate(plan: dict, require_ready: bool = False, *,
     except (TypeError, ValueError, OverflowError):
         alpha_ok = False
     need(alpha_ok, "familywise alpha must be in (0, 0.05]")
+    # Statistical significance and practical importance are distinct. Require
+    # a pre-registered minimum meaningful effect for every primary contrast.
+    min_effect = stats.get("minimum_effect")
+    min_effect_by_hypothesis = (
+        min_effect.get("absolute_delta_by_hypothesis")
+        if isinstance(min_effect, dict) else None)
+    need(isinstance(min_effect, dict),
+         "statistics.minimum_effect must define pre-registered meaningful effects")
+    if isinstance(min_effect, dict):
+        need(min_effect.get("metric") == "pooled_nll_per_token",
+             "minimum_effect.metric must be pooled_nll_per_token")
+        need(isinstance(min_effect.get("rationale"), str)
+             and bool(min_effect.get("rationale", "").strip()),
+             "minimum_effect.rationale must justify the thresholds")
+        need(min_effect.get("source") ==
+             "validation-only; freeze before held-out test access",
+             "minimum_effect.source must be validation-only and pre-test")
+    need(isinstance(min_effect_by_hypothesis, dict)
+         and set(min_effect_by_hypothesis) == REQUIRED_HYPOTHESES,
+         "minimum_effect.absolute_delta_by_hypothesis must define all four contrasts")
+    if isinstance(min_effect_by_hypothesis, dict):
+        for hypothesis in REQUIRED_HYPOTHESES:
+            value = min_effect_by_hypothesis.get(hypothesis)
+            need(isinstance(value, (int, float)) and not isinstance(value, bool)
+                 and math.isfinite(float(value)) and float(value) > 0,
+                 f"minimum meaningful effect for {hypothesis} must be finite and positive")
     n = len(seeds) if isinstance(seeds, list) else 0
     m = len(REQUIRED_HYPOTHESES)
     p_floor = 2 / (2 ** n) if n else math.inf
@@ -723,6 +779,7 @@ def validate(plan: dict, require_ready: bool = False, *,
         # minimum simulated power must all match the declared plan.
         errors.extend(_power_artifact_errors(
             stats, plan.get("study_id"), seeds, alpha, stats.get("target_power"),
+            min_effect_by_hypothesis,
             repo=repo, manifest_dir=manifest_dir))
     need(stats.get("report_per_seed_differences") is True, "per-seed differences must be reported")
     need(stats.get("report_effect_sizes_and_confidence_intervals") is True,
