@@ -11,26 +11,54 @@ requires, BEFORE any test-split access:
 `v12_supp._power_enumeration` is an EXACT enumeration over the OBSERVED
 validation magnitudes — a post-run design aid that cannot answer "will THIS
 seed count detect the effect we pre-registered".  This tool is the missing
-complement: it simulates the pre-registered four-hypothesis Holm family under
-declared plausible paired effect sizes and declared seed-level variance
-(or a bootstrap over the observed validation deltas), using the EXACT
-statistics the confirmatory analysis will use — `exp_lib.exact_signflip_p`
-plus `exp_lib.holm_adjust` — and reports per-hypothesis power, the
-minimum-power floor, and (with `--seed-sweep`) the minimum seed count that
-clears the declared target power.
+complement: it simulates the pre-registered four-hypothesis Holm family
+using the EXACT statistics the confirmatory analysis will use —
+`exp_lib.exact_signflip_p` plus `exp_lib.holm_adjust` — and reports
+per-hypothesis power, the minimum-power floor, and (with `--seed-sweep`)
+the minimum seed count that clears the declared target power.
+
+review-21, schema version 2 — the JOINT four-condition model.  The four
+pre-registered contrasts (three main + one interaction) are linear
+combinations of the SAME paired per-seed panel of the four factorial cells,
+so their cross-correlation is part of the familywise error structure the
+Holm family actually experiences.  The effect model therefore declares the
+four conditions jointly, and every Monte-Carlo replicate draws ONE paired
+panel:
+
+  * ``dist: joint_normal`` — per-condition means plus a 4x4 condition
+    covariance (the declared joint distribution); each replicate draws the
+    (n_seeds x 4 conditions) panel from MVN(mean, covariance);
+  * ``dist: paired_bootstrap`` — the observed validation-set conditions as
+    PAIRED rows (one row = one validation unit measured in all four cells);
+    each replicate resamples whole rows with replacement.
+
+The four contrast panels are derived from the same joint draw with the
+pre-registered contrast weights, each contrast gets its exact two-sided
+sign-flip p-value, and the four p-values of a replicate are Holm-corrected
+TOGETHER — the same paired-panel arithmetic the confirmatory analysis will
+perform.  The version-1 model simulated the four hypotheses independently
+(one mean/sd per contrast), which silently discarded the cross-contrast
+correlation: it could not represent "dynamic segmentation moves CSA but not
+HCA" as one correlated panel, and its familywise power readouts were
+computed under a joint structure the experiment will never produce.
+Version-1 specs and artifacts are refused fail-closed.
 
 The artifact JSON binds to `validate_followup_design.py`: setting
 `statistics.power_simulation_completed = true` now REQUIRES
 `statistics.power_simulation_artifact` to name an artifact produced by this
 tool whose study id, hypothesis family, seed count, target power, alpha and
-minimum simulated power all match the plan — the boolean alone stops being
-a rubber stamp.
+minimum simulated power all match the plan, and whose `effect_model` is a
+JOINT four-condition model (the design record declares
+`statistics.power_simulation_model = "joint_four_condition_paired"`) whose
+simulated alternatives reach the pre-registered minimum effects — the
+boolean alone stops being a rubber stamp.
 
 This is a design aid, not a guarantee: the projection is only as honest as
-the declared effect sizes and the variance estimate.  It must be computed on
-validation data / planning assumptions BEFORE any test-split access, and the
-spec inputs (means, sds / observed deltas) must be recorded next to the
-artifact so the projection is auditable.
+the declared joint distribution (or the observed paired rows it is built
+from).  It must be computed on validation data / planning assumptions
+BEFORE any test-split access, and the spec inputs (condition means,
+covariance / observed paired rows) are recorded next to the artifact so the
+projection is auditable.
 """
 from __future__ import annotations
 
@@ -43,9 +71,10 @@ from pathlib import Path
 import numpy as np
 
 import exp_lib as L
-from validate_followup_design import REQUIRED_HYPOTHESES
+from validate_followup_design import (CONDITION_CONTRASTS, JOINT_EFFECT_DISTS,
+                                      REQUIRED_CONDITIONS, REQUIRED_HYPOTHESES)
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 TOOL_NAME = 'followup_power_sim.py'
 # Monte-Carlo floors: fewer than 200 replicates certifies nothing (the Wilson
 # CI at 200 reps is wider than any practical power target band); more than
@@ -90,13 +119,62 @@ def _finite_level(value, lo, hi, hi_inclusive=False):
     return f
 
 
+def _covariance_problems(cov):
+    """Fail-closed validation of the declared 4x4 condition covariance.
+
+    The covariance is the scientifically load-bearing part of the joint model
+    (review-21): it carries the cross-condition correlation the four
+    pre-registered contrasts inherit, so it must be a real covariance —
+    finite, symmetric, positive on the diagonal, positive definite.
+    """
+    problems = []
+    n = len(REQUIRED_CONDITIONS)
+    if (not isinstance(cov, list) or len(cov) != n
+            or any(not isinstance(r, list) or len(r) != n for r in cov)):
+        problems.append('effect_model.covariance must be a 4x4 matrix (row per '
+                        'condition, in the order '
+                        f'{", ".join(REQUIRED_CONDITIONS)})')
+        return problems
+    for i in range(n):
+        for j in range(n):
+            v = cov[i][j]
+            if isinstance(v, _BAD_NUMS) or not isinstance(v, (int, float)) \
+                    or not math.isfinite(float(v)):
+                problems.append(f'effect_model.covariance[{i}][{j}] is not a '
+                                f'finite real number')
+                return problems
+    for i in range(n):
+        if float(cov[i][i]) <= 0.0:
+            problems.append(f'effect_model.covariance[{i}][{i}] must be > 0 (a '
+                            f'zero-variance condition would certify power from '
+                            f'a point mass)')
+    for i in range(n):
+        for j in range(i + 1, n):
+            if abs(float(cov[i][j]) - float(cov[j][i])) > 1e-12:
+                problems.append('effect_model.covariance must be symmetric '
+                                f'(covariance[{i}][{j}] != covariance[{j}][{i}])')
+    if not problems:
+        arr = np.asarray(cov, dtype=np.float64)
+        try:
+            np.linalg.cholesky(arr)
+        except np.linalg.LinAlgError:
+            problems.append('effect_model.covariance must be positive definite '
+                            '(Cholesky factorization failed) — a declared '
+                            'correlation structure no real paired panel could '
+                            'exhibit certifies nothing')
+    return problems
+
+
 def _spec_problems(spec):
     """Fail-closed spec validation. Returns a list of human-readable problems."""
     problems = []
     if not isinstance(spec, dict):
         return ['spec root is not a JSON object']
     if spec.get('schema_version') != SCHEMA_VERSION:
-        problems.append(f'schema_version must equal {SCHEMA_VERSION}')
+        problems.append(f'schema_version must equal {SCHEMA_VERSION} (the '
+                        'review-21 joint four-condition effect model; the '
+                        'version-1 independent per-contrast specs are no '
+                        'longer acceptable evidence)')
     sid = spec.get('study_id')
     if not isinstance(sid, str) or not sid.strip():
         problems.append('study_id must be a non-empty string')
@@ -127,41 +205,51 @@ def _spec_problems(spec):
         problems.append('effect_model must be a JSON object')
         return problems
     dist = em.get('dist')
-    if dist not in ('normal', 'bootstrap'):
-        problems.append("effect_model.dist must be 'normal' (declared mean/sd) or "
-                        "'bootstrap' (resample the observed validation deltas)")
-    hyp_set = set(REQUIRED_HYPOTHESES)
-    if dist == 'normal':
-        means, sds = em.get('mean'), em.get('sd')
-        for label, table, strict_pos in (('mean', means, False), ('sd', sds, True)):
-            if not isinstance(table, dict) or set(map(str, table or {})) != hyp_set:
-                problems.append(f'effect_model.{label} must map each of the four '
-                                f'hypothesis ids to a number')
-                continue
-            for k, v in table.items():
+    if dist not in JOINT_EFFECT_DISTS:
+        problems.append(
+            "effect_model.dist must be 'joint_normal' (declared condition means "
+            "plus a 4x4 condition covariance) or 'paired_bootstrap' (resample "
+            "whole paired rows of the observed validation conditions) — the "
+            "four pre-registered contrasts are computed from the SAME paired "
+            "panel and cannot be simulated independently (the version-1 "
+            "'normal'/'bootstrap' dists lost the cross-contrast correlation "
+            "and are no longer acceptable)")
+    cond_set = set(REQUIRED_CONDITIONS)
+    if dist == 'joint_normal':
+        means, cov = em.get('mean'), em.get('covariance')
+        if not isinstance(means, dict) or set(map(str, means or {})) != cond_set:
+            problems.append('effect_model.mean must map each of the four conditions '
+                            f'({", ".join(REQUIRED_CONDITIONS)}) to a number')
+        else:
+            for k, v in means.items():
                 f = _finite_level(v, -math.inf, math.inf) if not isinstance(v, _BAD_NUMS) else None
                 if f is None or math.isnan(f):
-                    problems.append(f'effect_model.{label}[{k}] is not a finite real number')
-                elif strict_pos and f <= 0.0:
-                    problems.append(f'effect_model.sd[{k}] must be > 0 (a zero variance panel '
-                                    f'would certify power from a point mass)')
-    elif dist == 'bootstrap':
-        obs = em.get('observed_deltas')
-        if not isinstance(obs, dict) or set(map(str, obs or {})) != hyp_set:
-            problems.append('effect_model.observed_deltas must map each of the four '
-                            'hypothesis ids to a list of validation-panel deltas')
+                    problems.append(f'effect_model.mean[{k}] is not a finite real number')
+        problems.extend(_covariance_problems(cov))
+    elif dist == 'paired_bootstrap':
+        obs = em.get('observed_conditions')
+        if not isinstance(obs, list) or len(obs) < 4:
+            problems.append('effect_model.observed_conditions needs at least 4 '
+                            'paired rows (one validation unit measured in all '
+                            'four cells) to resample jointly')
         else:
-            for k, vals in obs.items():
-                if not isinstance(vals, list) or len(vals) < 4:
-                    problems.append(f'effect_model.observed_deltas[{k}] needs at least 4 '
-                                    f'finite deltas to resample')
-                    continue
-                for v in vals:
+            for i, row in enumerate(obs):
+                if not isinstance(row, dict) or set(map(str, row or {})) != cond_set:
+                    problems.append(f'effect_model.observed_conditions[{i}] must map each '
+                                    'of the four conditions to a number (a PAIRED '
+                                    'row: one validation unit measured in all '
+                                    'four cells, resampled as a whole)')
+                    break
+                bad = False
+                for k, v in row.items():
                     if isinstance(v, _BAD_NUMS) or not isinstance(v, (int, float)) \
                             or not math.isfinite(float(v)):
-                        problems.append(f'effect_model.observed_deltas[{k}] contains a '
-                                        f'non-measurement value: {v!r}')
+                        problems.append(f'effect_model.observed_conditions[{i}][{k}] '
+                                        f'contains a non-measurement value: {v!r}')
+                        bad = True
                         break
+                if bad:
+                    break
     return problems
 
 
@@ -198,7 +286,7 @@ def _batch_exact_signflip_p(D):
     P = 1 << n
     positions = np.arange(n, dtype=np.int64)
     cnt = np.zeros(R, dtype=np.int64)
-    # Chunk the sign-pattern axis so the (patterns, replicates) statistic
+    # Chunk the sign-pattern axis so the (signs, replicates) statistic
     # block stays a few million entries regardless of R.
     chunk = max(1, min(P, (1 << 22) // max(R, 1)))
     for off in range(0, P, chunk):
@@ -232,29 +320,34 @@ def simulate_power(spec, n_seeds=None):
     alpha = float(spec['alpha'])
     target = float(spec['target_power'])
     reps = int(spec['mc_replicates'])
-    model = {'dist': spec['effect_model']['dist']}
-    if model['dist'] == 'normal':
-        model['mean'] = {str(k): float(v) for k, v in spec['effect_model']['mean'].items()}
-        model['sd'] = {str(k): float(v) for k, v in spec['effect_model']['sd'].items()}
-    else:
-        model['observed_deltas'] = {str(k): [float(x) for x in v]
-                                    for k, v in spec['effect_model']['observed_deltas'].items()}
+    em = spec['effect_model']
+    dist = em['dist']
     hyps = sorted(REQUIRED_HYPOTHESES)
+    conds = list(REQUIRED_CONDITIONS)
     rng = np.random.default_rng(int(spec['rng_seed']))
-    reps = int(spec['mc_replicates'])
-    # Draw the whole (replicates x n_seeds) delta matrix per hypothesis up
-    # front, then compute every replicate's exact sign-flip p in ONE batched
-    # pass (_batch_exact_signflip_p) and replay the Holm step-down per
-    # replicate with exp_lib.holm_adjust — the same statistics the
-    # confirmatory analysis will use, without thousands of scalar calls.
-    p_mats = {}
-    for h in hyps:
-        if model['dist'] == 'normal':
-            D = rng.normal(model['mean'][h], model['sd'][h], size=(reps, n))
-        else:
-            D = rng.choice(np.asarray(model['observed_deltas'][h], dtype=float),
-                           size=(reps, n), replace=True)
-        p_mats[h] = _batch_exact_signflip_p(D)
+    # Draw the whole (replicates x n_seeds x conditions) panel from the
+    # declared JOINT distribution, then derive every replicate's four
+    # contrast panels from the SAME joint draw with the pre-registered
+    # contrast weights (review-21).  The cross-contrast correlation the Holm
+    # family actually experiences is preserved instead of being lost to four
+    # independent per-hypothesis simulations.
+    if dist == 'joint_normal':
+        mu = np.asarray([float(em['mean'][c]) for c in conds], dtype=np.float64)
+        cov = np.asarray(em['covariance'], dtype=np.float64)
+        chol = np.linalg.cholesky(cov)
+        Z = rng.standard_normal((reps, n, len(conds)))
+        X = mu + Z @ chol.T
+    else:  # paired_bootstrap: resample WHOLE paired rows (never per condition)
+        rows = np.asarray([[float(row[c]) for c in conds]
+                           for row in em['observed_conditions']], dtype=np.float64)
+        idx = rng.integers(0, rows.shape[0], size=(reps, n))
+        X = rows[idx]
+    # Contrast weight matrix: (hypotheses, conditions), the exact definitions
+    # the confirmatory analysis will apply to the paired panel.
+    W = np.asarray([[float(CONDITION_CONTRASTS[h].get(c, 0.0)) for c in conds]
+                    for h in hyps], dtype=np.float64)
+    D = np.einsum('hc,rnc->hrn', W, X)  # (hypotheses, replicates, n_seeds)
+    p_mats = {h: _batch_exact_signflip_p(D[i]) for i, h in enumerate(hyps)}
     rejects = {h: 0 for h in hyps}
     n_all = 0
     n_any = 0
@@ -285,12 +378,26 @@ def simulate_power(spec, n_seeds=None):
     min_power = min(powers[h]['power'] for h in hyps)
     analytic = {f'q={q:.2f}': L.signflip_power(n, m, q, alpha)
                 for q in (0.80, 0.85, 0.90, 0.95)}
-    em_record = {'dist': model['dist']}
-    if model['dist'] == 'normal':
-        em_record['mean'] = model['mean']
-        em_record['sd'] = model['sd']
+    # Auditable effect-model record: the declared joint inputs verbatim, the
+    # pre-registered contrast weights, and the contrast means/sds the model
+    # implies (so a reader can verify the covariance actually reaches the
+    # contrasts before trusting any power number).
+    em_record = {'dist': dist, 'conditions': conds,
+                 'contrast_weights': {h: dict(CONDITION_CONTRASTS[h]) for h in hyps}}
+    if dist == 'joint_normal':
+        em_record['mean'] = {c: float(em['mean'][c]) for c in conds}
+        em_record['covariance'] = [[float(v) for v in row] for row in em['covariance']]
+        alt = W @ mu
+        csd = np.sqrt(np.einsum('hc,cd,hd->h', W, cov, W))
     else:
-        em_record['observed_deltas'] = model['observed_deltas']
+        em_record['observed_conditions'] = [
+            {c: float(row[c]) for c in conds} for row in em['observed_conditions']]
+        row_contrasts = rows @ W.T  # (validation units, hypotheses)
+        alt = row_contrasts.mean(axis=0)
+        csd = (row_contrasts.std(axis=0, ddof=1)
+               if rows.shape[0] > 1 else np.zeros(len(hyps)))
+    em_record['contrast_means'] = {h: float(alt[i]) for i, h in enumerate(hyps)}
+    em_record['contrast_sd'] = {h: float(csd[i]) for i, h in enumerate(hyps)}
     return {
         'schema_version': SCHEMA_VERSION,
         'tool': TOOL_NAME,
@@ -313,9 +420,11 @@ def simulate_power(spec, n_seeds=None):
         'analytic_projection_conservative': analytic,
         'seed_sweep': None,
         'recommended_n_seeds': None,
-        'note': ('design aid computed on declared effect sizes / validation variance '
-                 'BEFORE test access; not a guarantee — the projection is only as honest '
-                 'as the declared inputs, which are recorded in effect_model'),
+        'note': ('design aid computed on the declared JOINT four-condition '
+                 'model (condition means + covariance, or paired observed '
+                 'rows) BEFORE test access; not a guarantee — the projection '
+                 'is only as honest as the declared inputs, which are '
+                 'recorded in effect_model'),
     }
 
 
@@ -338,9 +447,9 @@ def run_seed_sweep(spec, ns):
     base['seed_sweep'] = sweep
     base['recommended_n_seeds'] = rec
     if rec is None:
-        base['note'] += ('; no swept n clears the target power at the declared effect '
-                         'sizes — increase the seed count beyond the sweep or revise '
-                         'the design, do not shrink the target')
+        base['note'] += ('; no swept n clears the target power at the declared joint '
+                         'effect model — increase the seed count beyond the sweep or '
+                         'revise the design, do not shrink the target')
     return base
 
 

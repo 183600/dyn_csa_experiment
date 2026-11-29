@@ -900,3 +900,100 @@ evidence release — the review's GPU-bound items stay exactly where reviews
 16–18 left them. The change is narrow: every state declaration in the
 follow-up template now needs a checkable artifact, and the documented
 verification entry points actually run.
+
+## 2026-11-29 — review 21: execute the CUDA/Triton certification path instead of hard-wiring CPU; simulate the four conditions jointly in the power tool
+
+Context: the twenty-first external review found two defects that both
+undermine the same promise — that the follow-up artifacts certify what the
+confirmatory run will actually execute. (1) `followup_gate_runner.py`'s
+parity gate constructed `torch.device('cpu')` unconditionally, so the
+`if dev.type == 'cuda'` Triton branch was dead code: the Triton kernels
+could never execute, no artifact could ever carry kernel-parity evidence,
+and the "CPU cannot certify the Triton layer" disclosure was a description
+of a structural impossibility, not of a run the tool could perform.
+(2) `followup_power_sim.py` drew the four pre-registered hypotheses
+independently (one `rng.normal(mean, sd)` per contrast), discarding the
+cross-contrast correlation the paired panel actually induces — its
+familywise (Holm) power readouts were computed under a joint structure the
+experiment will never produce.
+
+1. **`followup_gate_runner.py` — device selection, fail-closed.** The
+   parity gate now takes a device: `--device auto` (default) picks CUDA
+   when available, `--device cuda` raises `RuntimeError` on a machine
+   without a GPU (never a silent CPU fallback that would masquerade as GPU
+   evidence) and treats a CUDA run without an importable Triton backend as
+   a FAILED gate (the confirmatory training runs the Triton kernels, so a
+   reference-only CUDA run certifies nothing), and `--device cpu` records a
+   reference-only artifact. On CUDA the gate executes the Triton backend
+   alongside the reference twin (operator parity seeds 0/1 at the 1e-2
+   tier, model parity for csa_fixed / csa_dynamic / hybrid_dynamic at the
+   5e-2 gradient tier) and records `backends_tested`,
+   `cuda_available`, `triton_available` and `triton_certified`. Invalid
+   device strings raise `ValueError`. N133 locks the fail-closed contract.
+2. **`validate_followup_design.py` — gate evidence is enforced, not
+   disclosed.** `_gates_artifact_errors` now REJECTS a gate-family artifact
+   unless `eager_and_kernel_parity` actually executed the Triton backend
+   (`backends_tested` contains `triton`, `triton_certified` is true, the
+   gate passed) and the artifact was produced on a CUDA device
+   (`device` in {`cuda`, `cuda:0`}). A CPU reference run certifies the
+   reference path only. N129 was extended: a real CPU artifact with all
+   gates green now FAILS the binding with the specific missing-evidence
+   messages, and each evidence field is tamper-checked on its own.
+3. **`followup_power_sim.py` — the JOINT four-condition model (schema
+   version 2).** The effect model now declares the four experimental
+   conditions jointly (`joint_normal`: per-condition means + a validated
+   4x4 covariance — symmetric, positive diagonal, positive definite; or
+   `paired_bootstrap`: whole paired rows of observed validation
+   conditions). Each Monte-Carlo replicate draws ONE (n_seeds x 4) panel
+   from the declared joint distribution, derives the three main contrasts
+   and the interaction from that single draw with the pre-registered
+   weights, runs the exact two-sided sign-flip test per contrast, and
+   Holm-corrects the four p-values of the replicate together — the same
+   paired-panel arithmetic the confirmatory analysis will use. The artifact
+   records the declared inputs verbatim plus the implied
+   `contrast_means` / `contrast_sd`, so the covariance is auditable.
+   Version-1 independent specs/artifacts are refused fail-closed (a
+   remediation message names the joint dists). N134 locks the
+   correlation-preservation property: identical marginal means and sds
+   with the within-family correlation flipped from +0.9 to -0.9 moves
+   min_power from 0.99 to 0.25 — a regime the independent model could not
+   even express.
+4. **`validate_followup_design.py` + template — the power model is a
+   design commitment.** The template now declares
+   `statistics.power_simulation_model = "joint_four_condition_paired"`;
+   the validator requires it structurally, rejects power artifacts whose
+   `effect_model.dist` is not in the joint family, and derives the
+   minimum-effect alternatives through the pre-registered contrast weights
+   (joint_normal condition means and paired-bootstrap rows alike). N116 /
+   N117 were rewritten for the schema-v2 contract (spec fail-closed
+   mutations, joint wiring, paired-row resampling, sweep, CLI, tamper
+   cases including the legacy dists, and the minimum-effect binding both
+   ways).
+5. **Drive-by (pre-existing, disclosed):** N126's "no segmentation errors"
+   assertion matched the bare substring `segmentation`, which also appears
+   in the HYPOTHESIS NAME `attention_family_by_segmentation_interaction`;
+   review-20's null `minimum_effect` placeholders made the template emit
+   that hypothesis name as an error, so the suite was already red at the
+   review-20 HEAD before any review-21 change (verified on a pristine
+   checkout). The assertion now matches the validator's actual
+   segmentation-control findings. Full suite after this round:
+   `test_review_fixes.py` 420/420 main-level registrations (N133/N134
+   added) + the 15 open-block checks — 435/435, zero skips.
+6. **Frozen surfaces untouched:** the v12 manifest stays byte-identical,
+   no arm list changed, `CODE_SEMANTICS` stays `v11.128`, `v12_supp.py
+   plan` is unaffected, and the template's pre-freeze blockers are
+   unchanged (the template keeps failing `--verify-registry` with exactly
+   its eight intentional blockers; the new power-model field is declared,
+   not asserted true).
+
+**What this does NOT do.** No training, no test-split access, no
+evidence release — and, honestly: no actual CUDA/Triton numerical parity
+either. This sandbox has no GPU, so `--device cuda` raises exactly as
+designed and the Triton execution path is verified structurally (the
+evidence fields, the fail-closed contract, the validator's rejection of
+anything less) but not numerically; the parity run must be executed on a
+GPU box with Triton before `--require-ready` can pass. Likewise the joint
+power model's declared means/covariance in any real spec must come from
+the observed validation-set pairs (or a pre-declared planning assumption)
+recorded next to the artifact — this round changed the machinery, not the
+inputs, and no paired validation data was invented.

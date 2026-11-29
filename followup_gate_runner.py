@@ -25,13 +25,17 @@ field-by-field: setting ``algorithmic_gates.<name> = true`` then REQUIRES an
 ``algorithmic_gates_artifact`` whose tool, study id, arm coverage and
 per-gate pass status all match.
 
-CPU scope, disclosed instead of hidden: the runner executes the eager rope
-paths and the csa_kernels torch-reference backend (impl='ref') on CPU.  The
-Triton kernels and the CUDA-only G0 benchmark layer remain GPU work — the
-artifact records ``backends_tested`` and ``device`` so a CPU artifact can
-never masquerade as the full CUDA/Triton parity run.  These are correctness
-gates on the algorithm, not training, not test-split access, and not evidence
-that any method works.
+Device selection, fail-closed (review-21): ``--device auto`` (default) picks
+CUDA when available and CPU otherwise; ``--device cpu`` runs the CPU-runnable
+family only; ``--device cuda`` REQUIRES a GPU and an importable Triton backend
+(the parity gate then executes the Triton kernels alongside the reference
+twin — a CUDA run without Triton is a FAIL, not a silent skip).  Requesting
+CUDA on a machine without it raises instead of quietly certifying on CPU.
+The artifact records ``backends_tested``, ``device`` and ``triton_certified``
+so a CPU artifact can never masquerade as the full CUDA/Triton parity run —
+``validate_followup_design.py`` now enforces exactly that.  These are
+correctness gates on the algorithm, not training, not test-split access, and
+not evidence that any method works.
 
 Gates and what each actually checks (tiny geometry, deterministic seeds):
 
@@ -499,18 +503,31 @@ def gate_pure_hca_layer_registry(L, repo: Path):
 
 
 # ---------------------------------------------------------------------------
-# Gate 7: eager vs kernel-path parity (ref backend on CPU).
+# Gate 7: eager vs kernel-path parity (ref backend on CPU; ref + triton on
+# CUDA — a CUDA certification run must actually execute the Triton kernels).
 # ---------------------------------------------------------------------------
 
-def gate_eager_and_kernel_parity(L, repo: Path):
+def gate_eager_and_kernel_parity(L, repo: Path, device=None):
     import torch
     import csa_kernels as CK
     fails = []
     evidence = []
-    dev = torch.device('cpu')
+    if device is None:
+        device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    dev = torch.device(device)
+    if dev.type == 'cuda' and not torch.cuda.is_available():
+        raise RuntimeError('CUDA requested but unavailable')
     backends = ['ref']
-    if dev.type == 'cuda' and CK.triton_importable():
-        backends.append('triton')
+    if dev.type == 'cuda':
+        # A CUDA run that cannot execute Triton is a failed certification,
+        # never a silent reference-only fallback: the confirmatory training
+        # runs the Triton kernels, so the parity gate must exercise them.
+        if not CK.triton_importable():
+            fails.append(
+                'CUDA certification requires an importable Triton backend'
+            )
+        else:
+            backends.append('triton')
     worst_op = 0.0
     for impl in backends:
         tol = 1e-2 if impl == 'triton' else 1e-3
@@ -541,15 +558,31 @@ def gate_eager_and_kernel_parity(L, repo: Path):
                 fails.append(f'model parity impl={impl} {variant}: {res}')
     return {
         'status': 'fail' if fails else 'pass',
-        'checks': ['pool / indexer / attention operators: eager vs reference '
-                   'twin (values AND gradients), ref backend, fp32, seeds 0/1',
-                   'model-level eager-vs-ref forward loss + full parameter '
-                   'gradients for csa_fixed / csa_dynamic / hybrid_dynamic'],
+        'checks': [f'pool / indexer / attention operators: eager vs kernel '
+                   f'twin (values AND gradients), fp32, seeds 0/1, '
+                   f'backends: {"/".join(backends)}',
+                   f'model-level forward loss + full parameter gradients for '
+                   f'csa_fixed / csa_dynamic / hybrid_dynamic, '
+                   f'backends: {"/".join(backends)}'],
         'backends_tested': backends,
         'device': str(dev),
-        'triton_disclosure': 'Triton kernels and the CUDA G0 benchmark are '
-                             'GPU-only; a CPU artifact records the ref backend '
-                             'only and cannot certify the Triton path',
+        'cuda_available': bool(torch.cuda.is_available()),
+        'triton_available': bool(CK.triton_importable()),
+        'triton_certified': bool(
+            dev.type == 'cuda' and 'triton' in backends
+            and not fails
+        ),
+        'triton_disclosure': (
+            'CUDA certification run without an importable Triton backend: '
+            'the reference twin alone cannot certify the kernel path the '
+            'confirmatory training will run' if (
+                dev.type == 'cuda' and 'triton' not in backends) else
+            'CUDA certification run: the Triton backend was executed '
+            'alongside the reference twin; triton_certified reflects the '
+            'whole-gate result' if dev.type == 'cuda' else
+            'Triton kernels and the CUDA G0 benchmark are GPU-only; a CPU '
+            'artifact records the ref backend only and cannot certify the '
+            'Triton path'),
         'evidence': evidence,
         'failures': fails,
     }
@@ -566,19 +599,26 @@ GATE_RUNNERS = {
 }
 
 
-def run_gates(study_id: str, repo: Path, *, device_note: str = 'cpu') -> dict:
+def run_gates(study_id: str, repo: Path, *, device: str = 'auto') -> dict:
     if set(GATE_RUNNERS) != set(GATE_KEYS):
         raise RuntimeError('internal gate list mismatch: the runner table and '
                            'GATE_KEYS disagree; update both together')
     L = _repo_import(repo)
     import torch
+    if device == 'auto':
+        device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    if device == 'cuda' and not torch.cuda.is_available():
+        # Never silently degrade a requested CUDA certification to CPU.
+        raise RuntimeError('CUDA requested but unavailable')
+    if device not in ('cpu', 'cuda'):
+        raise ValueError(f'unsupported certification device: {device}')
     artifact = {
         'schema_version': SCHEMA_VERSION,
         'tool': TOOL_NAME,
         'study_id': str(study_id),
         'status': None,
         'generated_at_utc': _dt.datetime.now(_dt.timezone.utc).isoformat(),
-        'device': device_note,
+        'device': device,
         'torch': torch.__version__,
         'cuda_available': bool(torch.cuda.is_available()),
         'code_stamp': L.code_stamp(),
@@ -589,14 +629,19 @@ def run_gates(study_id: str, repo: Path, *, device_note: str = 'cpu') -> dict:
             'Correctness gates on the algorithm only: no training, no '
             'test-split access, no evidence that any method works.',
             'A CPU artifact certifies the eager paths and the csa_kernels '
-            'torch-reference backend; the Triton/CUDA parity layer requires '
-            'a GPU run of this same tool.',
+            'torch-reference backend only; the Triton/CUDA parity layer '
+            'requires a GPU run of this same tool (gates.'
+            'eager_and_kernel_parity.triton_certified), and the validator '
+            'refuses CPU artifacts as gate-family evidence.',
         ],
     }
     failures = []
     for key in GATE_KEYS:
         try:
-            res = GATE_RUNNERS[key](L, repo)
+            if key == 'eager_and_kernel_parity':
+                res = gate_eager_and_kernel_parity(L, repo, device=device)
+            else:
+                res = GATE_RUNNERS[key](L, repo)
         except Exception as exc:  # a crashed gate is a failed gate, never a skip
             res = {'status': 'fail',
                    'failures': [f'{type(exc).__name__}: {exc}']}
@@ -620,6 +665,15 @@ def main() -> int:
                         help='repository root holding exp_lib / v7_supp')
     parser.add_argument('--out', type=Path, default=Path('analysis_followup/algorithmic_gates.json'),
                         help='output artifact path (parent dirs are created)')
+    parser.add_argument(
+        '--device',
+        choices=('auto', 'cpu', 'cuda'),
+        default='auto',
+        help='device used for eager/kernel parity certification: auto picks '
+             'CUDA when available, cuda refuses to run without a GPU (and '
+             'without an importable Triton backend), cpu records a '
+             'reference-only artifact that cannot certify the gate family'
+    )
     args = parser.parse_args()
     study_id = args.study_id
     if study_id is None and args.design is not None:
@@ -632,7 +686,7 @@ def main() -> int:
               'is required — an artifact that cannot be bound to a plan '
               'certifies nothing', file=sys.stderr)
         return 2
-    artifact = run_gates(str(study_id), args.repo)
+    artifact = run_gates(str(study_id), args.repo, device=args.device)
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(artifact, indent=1, sort_keys=False) + '\n',

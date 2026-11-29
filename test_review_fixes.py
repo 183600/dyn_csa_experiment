@@ -3798,14 +3798,73 @@ def t_analytic_flops_model_and_flops_matched_dense():
         pass
 
 
-def _ps_spec(mean, sd, n=12, reps=250, seed=20261126, target=0.8, alpha=0.05):
+_PS_CONDS = ('csa_fixed', 'csa_dynamic', 'hca_fixed', 'hca_dynamic')
+# Condition-mean presets (pooled NLL per token, validation-scale numbers):
+# the four contrasts they imply are the pre-registered weights applied to
+# the SAME paired panel — d1=cd-cf, d2=hd-hf, d3=hf-cf, d4=(hd-hf)-(cd-cf).
+_PS_NULL = {c: 0.0 for c in _PS_CONDS}
+_PS_HUGE = {'csa_fixed': 0.0, 'csa_dynamic': -0.35,
+            'hca_fixed': 0.35, 'hca_dynamic': 0.7}
+_PS_MID = {k: 0.30 * v for k, v in _PS_HUGE.items()}
+# The weakest contrast sits at the same standardized effect the review-16
+# sweep used (z ~ 0.9), so 12 seeds miss the 0.8 target and 16 clear it.
+_PS_SWEEP = {'csa_fixed': 0.0, 'csa_dynamic': -0.09,
+             'hca_fixed': 0.127, 'hca_dynamic': 0.377}
+# Built so the binding contrast is a WITHIN-family one whose variance
+# 2 s^2 (1 - rho) swings with the declared correlation (see N134).
+_PS_RHO = {'csa_fixed': 0.0, 'csa_dynamic': -0.30,
+           'hca_fixed': 0.653, 'hca_dynamic': 0.953}
+
+
+def _ps_spec(cond_means=None, sd=0.1, rho=0.5, n=12, reps=250,
+             seed=20261126, target=0.8, alpha=0.05):
+    """A JOINT four-condition power spec (schema v2, review-21): per-condition
+    means plus a block covariance — correlation rho within each attention
+    family's (fixed, dynamic) pair, 0 across families (a plainly PSD
+    structure that still exercises the cross-contrast correlation)."""
     import followup_power_sim as PS
+    if cond_means is None:
+        cond_means = dict(_PS_NULL)
+    s2 = float(sd) * float(sd)
+    cov = [[s2 if i == j else (rho * s2 if i // 2 == j // 2 else 0.0)
+            for j in range(4)] for i in range(4)]
     return {
-        'schema_version': 1, 'study_id': 'dynamic-csa-hca-followup-v1',
+        'schema_version': 2, 'study_id': 'dynamic-csa-hca-followup-v1',
         'hypotheses': sorted(PS.REQUIRED_HYPOTHESES),
-        'effect_model': {'dist': 'normal',
-                         'mean': {h: mean for h in PS.REQUIRED_HYPOTHESES},
-                         'sd': {h: sd for h in PS.REQUIRED_HYPOTHESES}},
+        'effect_model': {'dist': 'joint_normal',
+                         'mean': {c: float(cond_means[c]) for c in _PS_CONDS},
+                         'covariance': cov},
+        'n_seeds': n, 'mc_replicates': reps, 'rng_seed': seed,
+        'alpha': alpha, 'target_power': target,
+    }
+
+
+def _ps_paired_rows():
+    """Eight PAIRED validation rows — one row is one validation unit measured
+    in all four cells, so resampling a row preserves the cross-condition
+    correlation the independent per-contrast bootstrap threw away."""
+    return [
+        {'csa_fixed': 0.02, 'csa_dynamic': -0.31, 'hca_fixed': 0.38, 'hca_dynamic': 0.62},
+        {'csa_fixed': -0.05, 'csa_dynamic': -0.28, 'hca_fixed': 0.44, 'hca_dynamic': 0.68},
+        {'csa_fixed': 0.11, 'csa_dynamic': -0.40, 'hca_fixed': 0.29, 'hca_dynamic': 0.51},
+        {'csa_fixed': -0.02, 'csa_dynamic': -0.36, 'hca_fixed': 0.41, 'hca_dynamic': 0.71},
+        {'csa_fixed': 0.07, 'csa_dynamic': -0.27, 'hca_fixed': 0.35, 'hca_dynamic': 0.58},
+        {'csa_fixed': -0.08, 'csa_dynamic': -0.44, 'hca_fixed': 0.47, 'hca_dynamic': 0.75},
+        {'csa_fixed': 0.04, 'csa_dynamic': -0.33, 'hca_fixed': 0.33, 'hca_dynamic': 0.55},
+        {'csa_fixed': -0.01, 'csa_dynamic': -0.29, 'hca_fixed': 0.39, 'hca_dynamic': 0.66},
+    ]
+
+
+def _ps_paired_spec(rows=None, n=12, reps=250, seed=20261126,
+                    target=0.8, alpha=0.05):
+    import followup_power_sim as PS
+    if rows is None:
+        rows = _ps_paired_rows()
+    return {
+        'schema_version': 2, 'study_id': 'dynamic-csa-hca-followup-v1',
+        'hypotheses': sorted(PS.REQUIRED_HYPOTHESES),
+        'effect_model': {'dist': 'paired_bootstrap',
+                         'observed_conditions': rows},
         'n_seeds': n, 'mc_replicates': reps, 'rng_seed': seed,
         'alpha': alpha, 'target_power': target,
     }
@@ -3816,19 +3875,28 @@ def t_followup_power_sim_contract():
     runnable tool — fail-closed spec validation, exact-statistic contract
     (the batched sign-flip p equals exp_lib's), correct power semantics,
     determinism, and a seed sweep that recommends the minimum n clearing
-    the declared target."""
+    the declared target.  Review-21: the spec is the JOINT four-condition
+    schema (version 2) — the version-1 independent per-contrast dists are
+    refused fail-closed, and the paired bootstrap resamples whole rows."""
     import argparse
 
     import followup_power_sim as PS
 
     # --- fail-closed spec validation -------------------------------------
-    bad = _ps_spec(-0.1, 0.1)
+    bad = _ps_spec(_PS_HUGE)
     for mutate, fragment in (
             (lambda s: s.__setitem__('alpha', 0.06), 'alpha'),
             (lambda s: s.__setitem__('n_seeds', True), 'n_seeds'),
+            (lambda s: s.__setitem__('schema_version', 1), 'schema_version'),
             (lambda s: s['effect_model'].__setitem__('dist', 'poisson'), 'dist'),
-            (lambda s: s['effect_model']['sd'].__setitem__(
-                sorted(PS.REQUIRED_HYPOTHESES)[0], 0.0), 'sd'),
+            (lambda s: s['effect_model'].__setitem__('dist', 'normal'), 'independently'),
+            (lambda s: s['effect_model']['mean'].pop('hca_fixed'), 'mean'),
+            (lambda s: s['effect_model']['covariance'][0].__setitem__(0, 0.0), 'covariance'),
+            (lambda s: s['effect_model']['covariance'][0].__setitem__(1, 0.0), 'symmetric'),
+            (lambda s: s['effect_model'].__setitem__(
+                'covariance', [[0.01 if i == j else -0.009 for j in range(4)]
+                               for i in range(4)]), 'positive definite'),
+            (lambda s: s['effect_model'].pop('covariance'), 'covariance'),
             (lambda s: s.__setitem__('mc_replicates', 25), 'mc_replicates'),
             (lambda s: s.__setitem__('hypotheses', s['hypotheses'][:3]), 'hypotheses'),
     ):
@@ -3837,8 +3905,19 @@ def t_followup_power_sim_contract():
         r = PS.simulate_power(s)
         assert r['status'] == 'invalid_spec', f'mutating {fragment} must fail closed'
         assert any(fragment in p for p in r['problems']), (fragment, r['problems'])
+    # the paired-bootstrap dist: a short panel and an unpaired row fail closed
+    short = _ps_paired_spec(rows=_ps_paired_rows()[:3])
+    r = PS.simulate_power(short)
+    assert r['status'] == 'invalid_spec' and any(
+        'observed_conditions' in p for p in r['problems']), r['problems']
+    unpaired = _ps_paired_spec(rows=[
+        {k: v for k, v in row.items() if k != 'hca_dynamic'}
+        for row in _ps_paired_rows()])
+    r = PS.simulate_power(unpaired)
+    assert r['status'] == 'invalid_spec' and any(
+        'PAIRED' in p for p in r['problems']), r['problems']
     # a valid spec never returns problems
-    ok = PS.simulate_power(_ps_spec(-0.1, 0.1))
+    ok = PS.simulate_power(_ps_spec(_PS_HUGE))
     assert ok['status'] == 'ok' and not ok.get('problems')
 
     # --- the batched p is exp_lib's exact p --------------------------------
@@ -3850,56 +3929,133 @@ def t_followup_power_sim_contract():
         pl = np.asarray([L.exact_signflip_p(list(row))['p'] for row in D])
         assert np.allclose(pb, pl, atol=1e-9), f'batch p must equal exp_lib p at n={n}'
 
+    # --- the joint model is wired through the pre-registered weights ------
+    art = PS.simulate_power(_ps_spec(_PS_HUGE, sd=0.10, rho=0.5))
+    em = art['effect_model']
+    assert em['dist'] == 'joint_normal'
+    assert em['conditions'] == ['csa_fixed', 'csa_dynamic', 'hca_fixed', 'hca_dynamic']
+    assert em['mean'] == _PS_HUGE
+    assert em['covariance'] == _ps_spec(_PS_HUGE, sd=0.10, rho=0.5)['effect_model']['covariance']
+    cm, cs = em['contrast_means'], em['contrast_sd']
+    assert abs(cm['dynamic_minus_fixed_within_CSA'] - (-0.35)) < 1e-12
+    assert abs(cm['dynamic_minus_fixed_within_HCA'] - 0.35) < 1e-12
+    assert abs(cm['HCA_minus_CSA_under_fixed_segmentation'] - 0.35) < 1e-12
+    assert abs(cm['attention_family_by_segmentation_interaction'] - 0.7) < 1e-12
+    # Var(d1)=2 s^2 (1-rho), Var(d3)=2 s^2, Var(d4)=4 s^2 (1-rho)
+    assert abs(cs['dynamic_minus_fixed_within_CSA'] - 0.1) < 1e-9
+    assert abs(cs['HCA_minus_CSA_under_fixed_segmentation'] - 0.1 * math.sqrt(2)) < 1e-9
+    assert abs(cs['attention_family_by_segmentation_interaction'] - 0.1 * math.sqrt(2)) < 1e-9
+
     # --- power semantics ---------------------------------------------------
     # zero effect -> rejection near the familywise size, far below any target
-    null = PS.simulate_power(_ps_spec(0.0, 1.0, n=12))
+    null = PS.simulate_power(_ps_spec(_PS_NULL, sd=1.0, n=12))
     assert null['min_power'] < 0.10, null['min_power']
-    # a large pre-registered effect -> essentially certain rejection
-    huge = PS.simulate_power(_ps_spec(-0.30, 0.10, n=12))
+    # a large pre-registered joint effect -> essentially certain rejection
+    huge = PS.simulate_power(_ps_spec(_PS_HUGE, 0.10, n=12))
     assert huge['min_power'] >= 0.95, huge['min_power']
     # power is monotone in the effect size at fixed n
-    mid = PS.simulate_power(_ps_spec(-0.12, 0.10, n=12))
+    mid = PS.simulate_power(_ps_spec(_PS_MID, 0.10, n=12))
     assert null['min_power'] < mid['min_power'] < huge['min_power']
     # the conservative analytic projection is recorded for cross-reference
     # (12 seeds, m=4, q=0.80 reproduces the review's 27.5% figure)
     assert abs(huge['analytic_projection_conservative']['q=0.80'] - 0.274877906944) < 1e-9
 
+    # --- the paired bootstrap resamples whole rows -------------------------
+    rows = _ps_paired_rows()
+    paired = PS.simulate_power(_ps_paired_spec())
+    assert paired['status'] == 'ok'
+    assert paired['effect_model']['observed_conditions'] == rows
+    for h, w in PS.CONDITION_CONTRASTS.items():
+        want = sum(sum(w.get(c, 0.0) * row[c] for c in PS.REQUIRED_CONDITIONS)
+                   for row in rows) / len(rows)
+        assert abs(paired['effect_model']['contrast_means'][h] - want) < 1e-12, h
+
     # --- determinism ---------------------------------------------------------
-    assert PS.simulate_power(_ps_spec(-0.1, 0.1)) == PS.simulate_power(_ps_spec(-0.1, 0.1))
+    assert PS.simulate_power(_ps_spec(_PS_HUGE, 0.1)) == PS.simulate_power(_ps_spec(_PS_HUGE, 0.1))
 
     # --- seed sweep recommends the minimum n clearing the target -----------
-    spec = _ps_spec(-0.09, 0.10, n=12)
+    spec = _ps_spec(_PS_SWEEP, 0.10, n=12)
     sweep = PS.run_seed_sweep(spec, [12, 16, 20])
     assert sweep['status'] == 'ok'
     pts = {s['n_seeds']: s for s in sweep['seed_sweep']}
     assert set(pts) == {12, 16, 20}
     assert pts[12]['meets_target'] is False, '12 seeds must miss the target here'
     assert sweep['recommended_n_seeds'] == 16, sweep['recommended_n_seeds']
-    # the artifact records the declared model (auditable inputs)
+    # the artifact records the declared joint model (auditable inputs)
     assert sweep['effect_model']['mean'] == spec['effect_model']['mean']
+    assert sweep['effect_model']['covariance'] == spec['effect_model']['covariance']
 
     # --- the CLI writes the artifact and exits 0 ----------------------------
     import tempfile
     with tempfile.TemporaryDirectory() as td:
         spec_path = pathlib.Path(td) / 'spec.json'
-        spec_path.write_text(json.dumps(_ps_spec(-0.3, 0.1, reps=250)), encoding='utf-8')
+        spec_path.write_text(json.dumps(_ps_spec(_PS_HUGE, 0.1, reps=250)), encoding='utf-8')
         rc = PS.main([str(spec_path), '--out', str(pathlib.Path(td) / 'art.json')])
         assert rc == 0, 'a valid spec must exit 0'
         art = json.loads((pathlib.Path(td) / 'art.json').read_text(encoding='utf-8'))
         assert art['status'] == 'ok' and art['meets_target'] is True
         # an invalid spec exits nonzero and still writes the failure artifact
-        spec_path.write_text(json.dumps(_ps_spec(-0.1, 0.1, alpha=0.5)), encoding='utf-8')
+        spec_path.write_text(json.dumps(_ps_spec(_PS_HUGE, 0.1, alpha=0.5)), encoding='utf-8')
         rc = PS.main([str(spec_path), '--out', str(pathlib.Path(td) / 'bad.json')])
         assert rc == 1
         assert json.loads((pathlib.Path(td) / 'bad.json').read_text(
             encoding='utf-8'))['status'] == 'invalid_spec'
 
 
+def t_followup_power_sim_joint_model():
+    """Review-21: the power simulation draws the four experimental
+    conditions as ONE paired panel per replicate.  The four contrast panels
+    are derived from the same joint draw with the pre-registered weights, so
+    the declared cross-condition correlation actually reaches the Holm
+    family: identical marginal condition means and sds with the
+    within-family correlation flipped produce very different contrast
+    variances (2 s^2 (1 - rho)) and with them very different attainable
+    power — a regime the version-1 independent per-contrast model could not
+    even express, which is exactly why it could not certify the family."""
+    import followup_power_sim as PS
+
+    # same marginal means and sds; ONLY the declared correlation changes
+    pos = PS.simulate_power(_ps_spec(_PS_RHO, sd=0.308, rho=0.9, reps=500))
+    neg = PS.simulate_power(_ps_spec(_PS_RHO, sd=0.308, rho=-0.9, reps=500))
+    assert pos['status'] == 'ok' and neg['status'] == 'ok'
+    # the contrast sd follows the declared covariance exactly
+    assert abs(pos['effect_model']['contrast_sd']['dynamic_minus_fixed_within_CSA']
+               - 0.308 * math.sqrt(2 * (1 - 0.9))) < 1e-9
+    assert abs(neg['effect_model']['contrast_sd']['dynamic_minus_fixed_within_CSA']
+               - 0.308 * math.sqrt(2 * (1 + 0.9))) < 1e-9
+    # and the attainable power moves with it: a highly correlated pair has
+    # a tiny within-family contrast (high power), an anticorrelated pair a
+    # huge one (power collapses)
+    assert neg['min_power'] < pos['min_power'] - 0.2, (
+        pos['min_power'], neg['min_power'])
+    # the joint draw really is joint: the paired panel carries one
+    # observation vector per seed, and every hypothesis's p-value comes
+    # from the SAME replicate row (the Holm replay consumes all four)
+    art = PS.simulate_power(_ps_spec(_PS_HUGE, 0.10, reps=250))
+    assert art['effect_model']['contrast_weights'] == {
+        h: dict(PS.CONDITION_CONTRASTS[h]) for h in art['hypotheses']}
+    # the version-1 schema cannot even be expressed anymore: an independent
+    # per-contrast spec is refused fail-closed with the remediation hint
+    legacy = _ps_spec(_PS_HUGE)
+    legacy['schema_version'] = 1
+    legacy['effect_model'] = {'dist': 'normal',
+                              'mean': {h: -0.3 for h in PS.REQUIRED_HYPOTHESES},
+                              'sd': {h: 0.1 for h in PS.REQUIRED_HYPOTHESES}}
+    r = PS.simulate_power(legacy)
+    assert r['status'] == 'invalid_spec'
+    assert any('schema_version' in p for p in r['problems'])
+    assert any('independently' in p for p in r['problems'])
+
+
 def t_followup_validator_binds_power_artifact():
     """Review-16: statistics.power_simulation_completed=true now REQUIRES the
     followup_power_sim.py artifact and cross-checks it against the plan
     (study, family, seed panel, alpha, target, minimum simulated power) —
-    the boolean alone is no longer a rubber stamp."""
+    the boolean alone is no longer a rubber stamp.  Review-21: the plan must
+    DECLARE the joint four-condition power model, the artifact's
+    effect_model must belong to the joint family, and the pre-registered
+    minimum effects bind through the contrast weights (joint_normal means
+    and paired-bootstrap rows alike)."""
     import tempfile
 
     import followup_power_sim as PS
@@ -3916,8 +4072,18 @@ def t_followup_validator_binds_power_artifact():
     errs = V.validate(p1, repo=pathlib.Path(REPO), manifest_dir=tmp)
     assert any('power_simulation_artifact' in e for e in errs), errs
 
-    # a genuine artifact bound to THIS plan removes the power-related errors
-    spec = _ps_spec(-0.30, 0.10, n=len(seeds), reps=250)
+    # the template declares the joint four-condition power model, and a plan
+    # that drops the declaration fails structurally (an independent
+    # per-contrast model cannot certify this design)
+    assert plan['statistics']['power_simulation_model'] == 'joint_four_condition_paired'
+    p0 = _copy.deepcopy(p1)
+    p0['statistics'].pop('power_simulation_model')
+    errs = V.validate(p0, repo=pathlib.Path(REPO), manifest_dir=tmp)
+    assert any('power_simulation_model' in e and 'jointly' in e for e in errs), errs
+
+    # a genuine joint-model artifact bound to THIS plan removes the
+    # power-related errors
+    spec = _ps_spec(_PS_HUGE, 0.10, n=len(seeds), reps=250)
     art = PS.simulate_power(spec)
     assert art['min_power'] >= 0.95
     (tmp / 'power_sim.json').write_text(json.dumps(art), encoding='utf-8')
@@ -3927,7 +4093,8 @@ def t_followup_validator_binds_power_artifact():
     errs = V.validate(p2, repo=pathlib.Path(REPO), manifest_dir=tmp)
     assert not [e for e in errs if 'power' in e.lower()], errs
 
-    # tampering is caught: min_power below target
+    # tampering is caught: min_power below target, and the legacy
+    # independent per-contrast dists can no longer certify the family
     for mutate, fragment in (
             (lambda a: a.__setitem__('min_power', 0.31), 'min_power'),
             (lambda a: a.__setitem__('n_seeds', 20), 'n_seeds'),
@@ -3935,6 +4102,10 @@ def t_followup_validator_binds_power_artifact():
             (lambda a: a.__setitem__('status', 'invalid_spec'), 'status'),
             (lambda a: a.__setitem__('mc_replicates', 40), 'mc_replicates'),
             (lambda a: a.__setitem__('hypotheses', a['hypotheses'][:3]), 'hypotheses'),
+            (lambda a: a['effect_model'].__setitem__('dist', 'normal'),
+             'correlated family'),
+            (lambda a: a['effect_model'].__setitem__('dist', 'bootstrap'),
+             'correlated family'),
     ):
         a = _copy.deepcopy(art)
         mutate(a)
@@ -3944,10 +4115,40 @@ def t_followup_validator_binds_power_artifact():
         errs = V.validate(p3, repo=pathlib.Path(REPO), manifest_dir=tmp)
         assert any(fragment in e for e in errs), (fragment, errs)
 
-    # an unreadable artifact path fails closed
+    # the minimum-effect binding reads the JOINT model through the
+    # pre-registered contrast weights: an artifact whose condition means
+    # imply contrasts below the registered minimums is refused, and one that
+    # reaches them passes (both joint_normal and paired_bootstrap paths)
     p4 = _copy.deepcopy(p2)
-    p4['statistics']['power_simulation_artifact'] = 'missing.json'
+    p4['statistics']['minimum_effect']['absolute_delta_by_hypothesis'] = {
+        h: 0.2 for h in V.REQUIRED_HYPOTHESES}
+    p4['statistics']['minimum_effect']['rationale'] = (
+        'registered minimum for the binding test (test fixture)')
     errs = V.validate(p4, repo=pathlib.Path(REPO), manifest_dir=tmp)
+    assert not any('does not reach its pre-registered minimum effect' in e
+                   for e in errs), errs
+    small = _ps_spec({'csa_fixed': 0.0, 'csa_dynamic': -0.12,
+                      'hca_fixed': 0.35, 'hca_dynamic': 0.7}, 0.10,
+                     n=len(seeds), reps=250)
+    (tmp / 'small.json').write_text(json.dumps(PS.simulate_power(small)),
+                                    encoding='utf-8')
+    p5 = _copy.deepcopy(p4)
+    p5['statistics']['power_simulation_artifact'] = 'small.json'
+    errs = V.validate(p5, repo=pathlib.Path(REPO), manifest_dir=tmp)
+    assert any('does not reach its pre-registered minimum effect' in e
+               and 'dynamic_minus_fixed_within_CSA' in e for e in errs), errs
+    paired_art = PS.simulate_power(_ps_paired_spec(n=len(seeds), reps=250))
+    assert paired_art['status'] == 'ok'
+    (tmp / 'paired.json').write_text(json.dumps(paired_art), encoding='utf-8')
+    p6 = _copy.deepcopy(p4)
+    p6['statistics']['power_simulation_artifact'] = 'paired.json'
+    errs = V.validate(p6, repo=pathlib.Path(REPO), manifest_dir=tmp)
+    assert not [e for e in errs if 'power' in e.lower()], errs
+
+    # an unreadable artifact path fails closed
+    p7 = _copy.deepcopy(p2)
+    p7['statistics']['power_simulation_artifact'] = 'missing.json'
+    errs = V.validate(p7, repo=pathlib.Path(REPO), manifest_dir=tmp)
     assert any('not a readable JSON object' in e for e in errs), errs
 
     # the untouched template still fails on the OLD message (no binding yet)
@@ -14201,7 +14402,18 @@ def t_followup_validator_segmentation_controls():
     assert {e['mechanism'] for e in entries} >= {'random_boundary', 'task_learned_boundary',
                                                  'oracle_boundary', 'cosine_threshold_no_comp_reg'}
     errs = VF.validate(plan, verify_registry=True, repo=pathlib.Path(REPO))
-    assert not any('segmentation' in e.lower() for e in errs), errs
+    # Review-21 drive-by: the bare 'segmentation' substring also matched the
+    # HYPOTHESIS NAME attention_family_by_segmentation_interaction, so the
+    # template's intentional pre-freeze blockers (review-20's null
+    # minimum_effect placeholders) tripped this assertion at review-20 HEAD
+    # and the suite was red before any review-21 change.  Match the
+    # validator's actual segmentation-control findings instead.
+    seg_findings = [e for e in errs
+                    if 'segmentation control' in e.lower()
+                    or 'segmentation-control' in e.lower()
+                    or 'boundary_policy' in e.lower()
+                    or 'oracle_boundary control' in e.lower()]
+    assert not seg_findings, seg_findings
     # removing the required random-boundary control fails the design check
     missing = _copy.deepcopy(plan)
     missing['design']['segmentation_controls'] = [
@@ -14298,9 +14510,11 @@ def t_kernel_pool_batched_bid_guard():
 
 def t_followup_gate_runner_contract():
     """Review-19: the algorithmic acceptance gates now have a producer.
-    followup_gate_runner.py runs all seven protocol gates on CPU (factorial
-    rope arms + the same-backbone isolation arm), writes a bindable JSON
-    artifact, and fails closed when a gate fails."""
+    followup_gate_runner.py runs all seven protocol gates (factorial rope
+    arms + the same-backbone isolation arm) on the selected device, writes a
+    bindable JSON artifact, and fails closed when a gate fails.  Review-21:
+    the artifact records honest device/backend evidence — a CPU run never
+    claims Triton certification."""
     import followup_gate_runner as GR
     art = GR.run_gates('dynamic-csa-hca-followup-v1', pathlib.Path(REPO))
     assert art['tool'] == 'followup_gate_runner.py'
@@ -14309,6 +14523,21 @@ def t_followup_gate_runner_contract():
     for k, v in art['gates'].items():
         assert v['status'] == 'pass', (k, v)
         assert v.get('failures') in (None, []), (k, v)
+    # review-21: the artifact records the device it actually ran on, and the
+    # parity gate reports honest backend/certification evidence — a CPU run
+    # records the reference backend only and never claims Triton parity
+    import torch
+    expect_dev = 'cuda' if torch.cuda.is_available() else 'cpu'
+    assert art['device'] == expect_dev, art['device']
+    parity = art['gates']['eager_and_kernel_parity']
+    assert parity['device'] == expect_dev
+    assert parity['cuda_available'] == torch.cuda.is_available()
+    if expect_dev == 'cpu':
+        assert parity['backends_tested'] == ['ref'], parity['backends_tested']
+        assert parity['triton_certified'] is False
+    else:
+        assert 'triton' in parity['backends_tested'], parity['backends_tested']
+        assert parity['triton_certified'] is True
     # the gate family covers the four factorial arms and the isolation arm
     g2 = art['gates']['future_perturbation_and_gradient']
     assert set(GR.FACTORIAL_ARMS) <= set(g2['arms'])
@@ -14331,11 +14560,54 @@ def t_followup_gate_runner_contract():
     assert art2['study_id'] == 'another-study'
 
 
+def t_followup_cuda_gate_requires_real_triton():
+    """Review-21: CUDA/Triton certification can never silently fall back to
+    CPU.  Requesting a CUDA run on a machine without CUDA fails closed with
+    RuntimeError (a quiet CPU artifact would masquerade as GPU evidence),
+    and an unsupported device string is rejected with ValueError instead of
+    being silently coerced to the reference path."""
+    import followup_gate_runner as GR
+    import torch
+
+    # CPU cannot claim Triton certification.
+    if not torch.cuda.is_available():
+        try:
+            GR.run_gates(
+                'test-study',
+                pathlib.Path(REPO),
+                device='cuda'
+            )
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError(
+                'CUDA certification must fail when CUDA is unavailable'
+            )
+
+    # Invalid device must never silently fall back to CPU.
+    try:
+        GR.run_gates(
+            'test-study',
+            pathlib.Path(REPO),
+            device='invalid-device'
+        )
+    except ValueError:
+        pass
+    else:
+        raise AssertionError(
+            'Invalid device must be rejected'
+        )
+
+
 def t_followup_validator_binds_gates_artifact():
     """Review-19 (anti-rubber-stamp): ``algorithmic_gates.<name> = true``
     without a real followup_gate_runner.py artifact is an error — the same
     fail-closed binding N117 established for the power simulation.  A real
-    artifact passes; null/tampered/study-mismatched/partial artifacts fail."""
+    artifact passes; null/tampered/study-mismatched/partial artifacts fail.
+    Review-21: a CPU artifact can no longer certify the gate family — it
+    fails closed on the missing Triton-backend/CUDA evidence even when
+    every per-gate status is 'pass', and only a CUDA-shaped artifact (real
+    Triton backend execution, triton_certified) satisfies the binding."""
     import validate_followup_design as VF
     import followup_gate_runner as GR
     plan = json.load(open(os.path.join(REPO, 'followup_design.template.json'), encoding='utf-8'))
@@ -14348,7 +14620,36 @@ def t_followup_validator_binds_gates_artifact():
         for k in VF.REQUIRED_GATE_KEYS:
             good['algorithmic_gates'][k] = True
         good['algorithmic_gates']['artifact'] = 'gates.json'
+        # review-21: a CPU artifact (reference backend only) is refused as
+        # gate-family evidence even though every gate reports 'pass'
         errs = VF.validate(good, verify_registry=True, repo=pathlib.Path(REPO),
+                           manifest_dir=pathlib.Path(td))
+        for fragment in (
+                'does not contain actual Triton backend execution evidence',
+                'does not certify Triton parity',
+                'was not produced on a CUDA device'):
+            assert any(fragment in e for e in errs), (fragment, errs)
+        # a CUDA-shaped artifact — the real CPU run upgraded with exactly the
+        # fields a genuine ``--device cuda`` run records (test machinery in
+        # the spirit of the doc panel's real-shaped fixture) — passes the
+        # binding
+        cuda_shaped = _copy.deepcopy(art)
+        cuda_shaped['device'] = 'cuda'
+        cuda_shaped['cuda_available'] = True
+        parity = cuda_shaped['gates']['eager_and_kernel_parity']
+        parity['device'] = 'cuda'
+        parity['backends_tested'] = ['ref', 'triton']
+        parity['cuda_available'] = True
+        parity['triton_available'] = True
+        parity['triton_certified'] = True
+        parity['triton_disclosure'] = ('CUDA certification run: the Triton '
+                                       'backend was executed alongside the '
+                                       'reference twin')
+        p_cuda = pathlib.Path(td) / 'cuda.json'
+        p_cuda.write_text(json.dumps(cuda_shaped), encoding='utf-8')
+        good_cuda = _copy.deepcopy(good)
+        good_cuda['algorithmic_gates']['artifact'] = 'cuda.json'
+        errs = VF.validate(good_cuda, verify_registry=True, repo=pathlib.Path(REPO),
                            manifest_dir=pathlib.Path(td))
         assert not any('algorithmic_gates.artifact' in e for e in errs), errs
         # null artifact with true flags -> error
@@ -14357,7 +14658,7 @@ def t_followup_validator_binds_gates_artifact():
         errs = VF.validate(bad, repo=pathlib.Path(REPO), manifest_dir=pathlib.Path(td))
         assert any('algorithmic_gates.artifact must name' in e for e in errs), errs
         # tampered: one gate reports fail
-        tampered = _copy.deepcopy(art)
+        tampered = _copy.deepcopy(cuda_shaped)
         tampered['gates']['fp32_and_bf16_forward_backward']['status'] = 'fail'
         p_bad = pathlib.Path(td) / 'bad.json'
         p_bad.write_text(json.dumps(tampered), encoding='utf-8')
@@ -14366,7 +14667,7 @@ def t_followup_validator_binds_gates_artifact():
         errs = VF.validate(bad2, repo=pathlib.Path(REPO), manifest_dir=pathlib.Path(td))
         assert any('is declared true but the artifact reports status' in e for e in errs), errs
         # study mismatch
-        mismatch = _copy.deepcopy(art)
+        mismatch = _copy.deepcopy(cuda_shaped)
         mismatch['study_id'] = 'not-this-study'
         p_bad2 = pathlib.Path(td) / 'bad2.json'
         p_bad2.write_text(json.dumps(mismatch), encoding='utf-8')
@@ -14375,7 +14676,7 @@ def t_followup_validator_binds_gates_artifact():
         errs = VF.validate(bad3, repo=pathlib.Path(REPO), manifest_dir=pathlib.Path(td))
         assert any("does not match the plan's" in e for e in errs), errs
         # partial coverage (a gate missing from the artifact table)
-        partial = _copy.deepcopy(art)
+        partial = _copy.deepcopy(cuda_shaped)
         partial['gates'].pop('pure_hca_layer_registry_verified')
         p_bad3 = pathlib.Path(td) / 'bad3.json'
         p_bad3.write_text(json.dumps(partial), encoding='utf-8')
@@ -14383,6 +14684,31 @@ def t_followup_validator_binds_gates_artifact():
         bad4['algorithmic_gates']['artifact'] = 'bad3.json'
         errs = VF.validate(bad4, repo=pathlib.Path(REPO), manifest_dir=pathlib.Path(td))
         assert any('does not cover every required gate' in e for e in errs), errs
+        # review-21 evidence tampering: each CUDA/Triton evidence field is
+        # load-bearing on its own — forging the device string without the
+        # backend evidence (and vice versa) is still refused
+        for mutate, fragment in (
+                (lambda a: a.__setitem__('device', 'cpu'),
+                 'was not produced on a CUDA device'),
+                (lambda a: a['gates']['eager_and_kernel_parity'].__setitem__(
+                    'backends_tested', ['ref']),
+                 'does not contain actual Triton backend execution evidence'),
+                (lambda a: a['gates']['eager_and_kernel_parity'].__setitem__(
+                    'triton_certified', False),
+                 'does not certify Triton parity'),
+                (lambda a: a['gates']['eager_and_kernel_parity'].__setitem__(
+                    'status', 'fail'),
+                 'eager_and_kernel_parity did not pass'),
+        ):
+            a = _copy.deepcopy(cuda_shaped)
+            mutate(a)
+            p_t = pathlib.Path(td) / 't.json'
+            p_t.write_text(json.dumps(a), encoding='utf-8')
+            b = _copy.deepcopy(good)
+            b['algorithmic_gates']['artifact'] = 't.json'
+            errs = VF.validate(b, repo=pathlib.Path(REPO),
+                               manifest_dir=pathlib.Path(td))
+            assert any(fragment in e for e in errs), (fragment, errs)
         # all-false flags (the template state) demand no artifact
         errs = VF.validate(plan, repo=pathlib.Path(REPO))
         assert not any('algorithmic_gates.artifact' in e for e in errs), errs
@@ -14961,6 +15287,8 @@ def main():
     _check('N130 frozen stratified document-panel sampler (review-19)', t_followup_doc_panel_sampler)
     _check('N131 validator binds the frozen doc panel (review-19)', t_followup_validator_binds_doc_panel)
     _check('N132 template carries the new artifact slots (review-19)', t_template_carries_artifact_fields)
+    _check('N133 CUDA/Triton certification cannot silently use CPU (review-21)', t_followup_cuda_gate_requires_real_triton)
+    _check('N134 power sim draws the four conditions jointly (review-21)', t_followup_power_sim_joint_model)
     fails = [r for r in _results if r[1] not in ('PASS', 'SKIP')]
     skips = [r for r in _results if r[1] == 'SKIP']
     print(f'\n[test] {len(_results) - len(fails) - len(skips)}/{len(_results)} passed, {len(skips)} skipped, {len(fails)} failed')

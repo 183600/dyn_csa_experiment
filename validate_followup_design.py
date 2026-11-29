@@ -59,6 +59,71 @@ REQUIRED_GATE_KEYS = (
     "eager_and_kernel_parity",
 )
 
+# The four experimental conditions (the 2x2 factorial cells) whose PAIRED
+# per-seed observations define the pre-registered contrasts (review-21).
+# The four contrasts are linear combinations of the SAME paired panel, so
+# they are correlated through the condition-level covariance: an effect
+# model that simulates the four hypotheses independently cannot reproduce
+# that correlation and cannot certify the familywise power.
+REQUIRED_CONDITIONS = (
+    "csa_fixed", "csa_dynamic", "hca_fixed", "hca_dynamic",
+)
+# Pre-registered contrast weights over the four conditions (the exact
+# definitions the confirmatory analysis will apply to the paired panel).
+CONDITION_CONTRASTS = {
+    "dynamic_minus_fixed_within_CSA":      {"csa_dynamic": 1.0, "csa_fixed": -1.0},
+    "dynamic_minus_fixed_within_HCA":      {"hca_dynamic": 1.0, "hca_fixed": -1.0},
+    "HCA_minus_CSA_under_fixed_segmentation":
+                                          {"hca_fixed": 1.0, "csa_fixed": -1.0},
+    # (hca_dynamic - hca_fixed) - (csa_dynamic - csa_fixed)
+    "attention_family_by_segmentation_interaction":
+                                          {"hca_dynamic": 1.0, "csa_fixed": 1.0,
+                                           "hca_fixed": -1.0, "csa_dynamic": -1.0},
+}
+# The only effect-model dists a power artifact may certify with: both
+# simulate the four conditions JOINTLY per replicate.
+JOINT_EFFECT_DISTS = ("joint_normal", "paired_bootstrap")
+# The design-level declaration that the power model is the joint paired
+# four-condition model (statistics.power_simulation_model).
+POWER_SIMULATION_MODEL = "joint_four_condition_paired"
+
+
+def _joint_alternative_means(model: dict) -> dict | None:
+    """Per-hypothesis alternative means from a JOINT four-condition model.
+
+    ``joint_normal``: the declared condition means combined with the
+    pre-registered contrast weights.  ``paired_bootstrap``: the mean paired
+    contrast over the observed condition rows.  Anything else — including a
+    malformed table — returns None, and the caller fails closed on it.
+    """
+
+    def _num(value):
+        return (isinstance(value, (int, float)) and not isinstance(value, bool)
+                and math.isfinite(float(value)))
+
+    dist = model.get("dist")
+    if dist == "joint_normal":
+        means = model.get("mean")
+        if not isinstance(means, dict) or not all(
+                _num(means.get(c)) for c in REQUIRED_CONDITIONS):
+            return None
+        return {h: sum(float(w) * float(means[c]) for c, w in weights.items())
+                for h, weights in CONDITION_CONTRASTS.items()}
+    if dist == "paired_bootstrap":
+        rows = model.get("observed_conditions")
+        if not isinstance(rows, list) or not rows:
+            return None
+        totals = {h: 0.0 for h in CONDITION_CONTRASTS}
+        for row in rows:
+            if not isinstance(row, dict) or not all(
+                    _num(row.get(c)) for c in REQUIRED_CONDITIONS):
+                return None
+            for h, weights in CONDITION_CONTRASTS.items():
+                totals[h] += sum(float(w) * float(row[c])
+                                 for c, w in weights.items())
+        return {h: totals[h] / len(rows) for h in totals}
+    return None
+
 
 def _power_artifact_errors(stats: dict, study_id, seeds, alpha, target_power,
                            minimum_effect_by_hypothesis, *,
@@ -147,32 +212,36 @@ def _power_artifact_errors(stats: dict, study_id, seeds, alpha, target_power,
     # Bind the simulated alternatives to the pre-registered minimum meaningful
     # effects. Otherwise an optimistic power artifact could certify a design
     # using effects smaller than the claim's declared practical threshold.
+    # review-21: the alternatives are read from a JOINT four-condition effect
+    # model (the per-contrast means are derived with the pre-registered
+    # contrast weights); the independent per-contrast dists can no longer
+    # certify anything.
     model = payload.get("effect_model")
     if not isinstance(model, dict):
         errors.append("power_simulation_artifact has no effect_model")
-    elif isinstance(minimum_effect_by_hypothesis, dict):
+    else:
         dist = model.get("dist")
-        for hypothesis, minimum in minimum_effect_by_hypothesis.items():
-            if (isinstance(minimum, bool) or not isinstance(minimum, (int, float))
-                    or not math.isfinite(float(minimum)) or float(minimum) <= 0):
-                continue  # The structural validator reports the malformed threshold.
-            if dist == "normal":
-                means = model.get("mean")
-                value = means.get(hypothesis) if isinstance(means, dict) else None
-            elif dist == "bootstrap":
-                samples = model.get("observed_deltas")
-                values = samples.get(hypothesis) if isinstance(samples, dict) else None
-                value = (sum(values) / len(values)
-                         if isinstance(values, list) and values else None)
-            else:
-                value = None
-            if (isinstance(value, bool) or not isinstance(value, (int, float))
-                    or not math.isfinite(float(value))
-                    or abs(float(value)) + 1e-12 < float(minimum)):
-                errors.append(
-                    f"power_simulation_artifact alternative for {hypothesis} "
-                    f"does not reach its pre-registered minimum effect "
-                    f"({value!r} vs {minimum!r})")
+        if dist not in JOINT_EFFECT_DISTS:
+            errors.append(
+                f"power_simulation_artifact effect_model.dist {dist!r} cannot "
+                f"certify the pre-registered correlated family — the four "
+                f"contrasts are computed from the same paired panel and must "
+                f"be simulated jointly ({' / '.join(JOINT_EFFECT_DISTS)})")
+        if isinstance(minimum_effect_by_hypothesis, dict):
+            alternatives = _joint_alternative_means(model)
+            for hypothesis, minimum in minimum_effect_by_hypothesis.items():
+                if (isinstance(minimum, bool) or not isinstance(minimum, (int, float))
+                        or not math.isfinite(float(minimum)) or float(minimum) <= 0):
+                    continue  # The structural validator reports the malformed threshold.
+                value = (alternatives.get(hypothesis)
+                         if isinstance(alternatives, dict) else None)
+                if (isinstance(value, bool) or not isinstance(value, (int, float))
+                        or not math.isfinite(float(value))
+                        or abs(float(value)) + 1e-12 < float(minimum)):
+                    errors.append(
+                        f"power_simulation_artifact alternative for {hypothesis} "
+                        f"does not reach its pre-registered minimum effect "
+                        f"({value!r} vs {minimum!r})")
     return errors
 
 
@@ -213,8 +282,11 @@ def _gates_artifact_errors(gates: dict, plan: dict, *, repo: Path | None,
     is an error.  The artifact must cover ALL required gates (a partial run
     certifies nothing), every gate must be ``pass`` (a single failing gate
     fails the plan), and the study id must match.  Device/backend coverage
-    is disclosed by the artifact itself (a CPU artifact records the
-    reference backend and cannot masquerade as the CUDA/Triton parity run).
+    is ENFORCED, not merely disclosed (review-21): a CPU artifact records
+    the reference backend only and can never certify the gate family —
+    the confirmatory training runs the Triton kernels on GPU, so the
+    artifact must carry actual Triton-backend execution evidence from a
+    CUDA device.
     """
     errors: list[str] = []
     study_id = plan.get("study_id")
@@ -256,6 +328,36 @@ def _gates_artifact_errors(gates: dict, plan: dict, *, repo: Path | None,
         elif isinstance(entry, dict) and gstatus != "pass":
             errors.append(f"algorithmic_gates.artifact gate {k} reports "
                           f"{gstatus!r} — the gate family fails as a whole")
+
+    # A CPU reference run cannot certify CUDA/Triton kernel parity.
+    parity = art_gates.get("eager_and_kernel_parity")
+    if not isinstance(parity, dict):
+        errors.append(
+            "algorithmic_gates.artifact has no kernel parity evidence"
+        )
+    else:
+        backends = parity.get("backends_tested")
+        if not isinstance(backends, list) or "triton" not in backends:
+            errors.append(
+                "algorithmic_gates.artifact does not contain actual "
+                "Triton backend execution evidence"
+            )
+
+        if parity.get("triton_certified") is not True:
+            errors.append(
+                "algorithmic_gates.artifact does not certify Triton parity"
+            )
+
+        if parity.get("status") != "pass":
+            errors.append(
+                "algorithmic_gates.eager_and_kernel_parity did not pass"
+            )
+
+    if payload.get("device") not in ("cuda", "cuda:0"):
+        errors.append(
+            "algorithmic_gates.artifact was not produced on a CUDA device"
+        )
+
     return errors
 
 
@@ -733,6 +835,18 @@ def validate(plan: dict, require_ready: bool = False, *,
     need(stats.get("paired_by") == "seed", "primary comparisons must be paired by seed")
     need(stats.get("test") == "exact_two_sided_sign_flip", "exact two-sided sign-flip test required")
     need(stats.get("correction") == "Holm", "Holm correction required")
+    # review-21: the power model itself is a design commitment.  The four
+    # primary contrasts are computed from the SAME paired per-seed panel, so
+    # their cross-correlation is part of the familywise error structure: an
+    # independent per-contrast simulation loses it and cannot certify this
+    # design.  The template declares the joint four-condition model and the
+    # power artifact's effect_model must match that family.
+    need(stats.get("power_simulation_model") == POWER_SIMULATION_MODEL,
+         "statistics.power_simulation_model must be "
+         f"{POWER_SIMULATION_MODEL!r} — the four contrasts share one paired "
+         "panel, so the power model must simulate the four conditions "
+         "jointly (independent per-contrast simulation loses the "
+         "cross-contrast correlation)")
     alpha = stats.get("familywise_alpha")
     try:
         alpha_ok = (isinstance(alpha, (int, float)) and not isinstance(alpha, bool)

@@ -93,6 +93,17 @@ owner 退役 v12 证据作为主张依据（见顶部引注），follow-up 协�
 
 改动后的验证：`test_review_fixes.py` 427/427（新增 N121–N126）、`test_open_block.py` 15/15、`audit_gates.py causality` PASS、`mech_selection.py smoke` 数值逐位不变、`validate_followup_design.py --verify-registry` 仅剩有意 pre-freeze 阻塞、`v12_supp.py plan` 不受影响。
 
+## 评审二十一硬化（review 21）
+
+两个缺陷破坏的是同一个承诺——「follow-up 工件证明的是确认性实验将真正执行的路径」。零训练、零 test 访问、冻结清单零字节改动、`CODE_SEMANTICS` 保持 `v11.128`：
+
+- **CUDA/Triton 认证路径从「硬编码 CPU」变为真实可执行**：`followup_gate_runner.py` 的 parity 门原来无条件构造 `torch.device('cpu')`，`if dev.type == 'cuda'` 的 Triton 分支是死代码——Triton 内核永远不会被执行，任何工件都拿不到内核一致性证据。现在接受 `--device auto|cpu|cuda`：`auto`（默认）有 GPU 时选 CUDA；`cuda` 在无 GPU 时直接 `RuntimeError`（绝不静默降级到 CPU 冒充 GPU 证据），有 GPU 但 Triton 不可导入时按**失败**处理（确认性训练跑的就是 Triton 内核，只跑参考实现的 CUDA 运行什么都证明不了）；`cpu` 记录参考后端工件。CUDA 运行会同时执行 Triton 内核与参考孪生，并记录 `backends_tested` / `triton_certified` / `cuda_available` / `triton_available`（N133）。
+- **CPU 工件不再能冒充 GPU 认证**：`validate_followup_design.py` 之前只要七门全 `pass` 就接受 CPU 工件；现在门禁族工件必须携带真实 Triton 后端执行证据（`backends_tested` 含 `triton`、`triton_certified` 为真）且产自 CUDA 设备——CPU 参考通过只证明参考路径正确，不证明 Triton 内核正确（N129 扩展了逐字段篡改检查）。
+- **功效模拟改为四条件联合建模（schema v2）**：`followup_power_sim.py` 联合声明四个实验条件（`joint_normal`：条件均值 + 校验过的 4x4 协方差；或 `paired_bootstrap`：整行配对重采样验证集观测），每个 Monte Carlo replicate 只抽一张配对面板，用预注册权重从同一抽取导出三个主对比与一个交互对比，再对同 replicate 的四个 p 值做 Holm 校正。v1 按假设独立仿真丢掉了配对面板带来的跨对比相关，其族级功效读数建立在实验永远不会产生的联合结构上——v1 规格与工件一律 fail-closed 拒绝。模板新增 `statistics.power_simulation_model = "joint_four_condition_paired"`，验证器强制该声明，且最小效应绑定改经对比权重推导（N116/N117 重写，N134 锁定相关性保持：同样边际均值与方差、族内相关 +0.9 翻到 -0.9，min_power 从 0.99 掉到 0.25）。
+- **顺手修复（既有缺陷，已披露）**：N126 的「无 segmentation 错误」断言匹配裸子串 `segmentation`，而假设名 `attention_family_by_segmentation_interaction` 也含该词——review-20 的 null 最小效应占位符使模板把假设名当错误输出，评审 20 的 HEAD 上套件其实已经红了（已在原始检出上验证）。断言改为匹配验证器真实的 segmentation-control 报错。
+
+改动后的验证：`test_review_fixes.py` 435/435（新增 N133/N134）、`audit_gates.py causality` 七个 rope 臂全过、`validate_followup_design.py --verify-registry` 仍恰好是八个有意的 pre-freeze 阻塞、`followup_gate_runner.py --device cpu` 产出参考后端工件、`--device cuda` 在本无 GPU 环境按设计抛 `RuntimeError`。真实的 CUDA/Triton 数值一致性仍需有 GPU 与 Triton 的机器执行：本轮修的是机制，不是物理。
+
 ## 仓库结构
 
 仓库只保留**源码、驱动脚本与设计文档**。所有实验结果目录（`results_*/`）、

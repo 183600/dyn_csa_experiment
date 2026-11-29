@@ -89,6 +89,7 @@
     "familywise_alpha": 0.05,
     "minimum_effective_seeds": 8,
     "power_simulation_completed": false,
+    "power_simulation_model": "joint_four_condition_paired",
     "power_simulation_artifact": null,
     "minimum_effect": {
       "metric": "pooled_nll_per_token",

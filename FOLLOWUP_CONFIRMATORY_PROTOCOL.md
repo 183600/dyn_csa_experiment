@@ -12,8 +12,9 @@ choose thresholds after inspecting test results. A small p-value alone does not
 establish practical importance.
 
 The `followup_power_sim.py` effect model must simulate alternatives at least as
-large as these registered thresholds. The validator binds the power artifact to
-the thresholds. If the required power cannot be reached at the declared seed
+large as these registered thresholds (the validator derives each alternative
+through the pre-registered contrast weights over the four conditions). The
+validator binds the power artifact to the thresholds. If the required power cannot be reached at the declared seed
 count, increase the seed count or narrow the claim before freezing; do not lower
 the target effect or power threshold after observing confirmatory outcomes.
 
@@ -272,8 +273,7 @@ plausible paired effect sizes and the observed validation-set variance. Increase
 the seed count if the target power is not reached.
 
 **The simulation tool is wired** (review-16): `followup_power_sim.py`
-projects per-hypothesis Holm power under a declared effect model (`normal`
-mean/sd or a `bootstrap` over the observed validation deltas), using the exact
+projects per-hypothesis Holm power under a declared effect model, using the exact
 statistics the confirmatory analysis will use (`exp_lib.exact_signflip_p` +
 `exp_lib.holm_adjust`); `--seed-sweep` reports the minimum seed count that
 clears the declared target. The artifact JSON binds to the validator:
@@ -283,6 +283,22 @@ study id, hypothesis family, seed panel, alpha, target power and minimum
 simulated power all match the plan — a bare boolean no longer passes
 `--require-ready`. The declared effect sizes / variance inputs are recorded in
 the artifact's `effect_model` block so the projection is auditable.
+
+**The effect model is JOINT (review-21).** The four contrasts are computed
+from the SAME paired per-seed panel, so the simulation must preserve their
+cross-correlation: `followup_power_sim.py` (schema version 2) declares the
+four experimental conditions jointly — `joint_normal` (per-condition means
+plus a 4x4 condition covariance) or `paired_bootstrap` (whole paired rows
+of the observed validation conditions) — draws ONE paired panel per Monte-
+Carlo replicate, and derives the three main contrasts and the interaction
+from that single draw with the pre-registered weights before the Holm
+replay. The design record declares `statistics.power_simulation_model =
+"joint_four_condition_paired"`; the validator refuses artifacts whose
+`effect_model.dist` simulates the four hypotheses independently (the
+version-1 `normal`/`bootstrap` dists lost the cross-contrast correlation,
+so their familywise power readouts were computed under a joint structure
+the experiment will never produce), and derives the minimum-effect
+alternatives through the contrast weights for both joint dists.
 
 **Stopping rule.** This is a single-look, fixed-n study: exactly one analysis
 after all registered seeds complete (`stopping_rule =
@@ -319,7 +335,7 @@ Before any confirmatory training:
 These are correctness tests, not evidence that one method is better.
 
 **The gate runner is wired** (review-19): `followup_gate_runner.py` runs all
-seven gates on CPU over the follow-up rope arms (the four factorial cells plus
+seven gates over the follow-up rope arms (the four factorial cells plus
 the same-backbone dense isolation arm) at tiny geometry and writes the JSON
 artifact that `validate_followup_design.py` binds field-by-field: setting
 `algorithmic_gates.<name> = true` now REQUIRES `algorithmic_gates.artifact` to
@@ -328,6 +344,22 @@ pass status all match — the booleans alone stopped being acceptable evidence,
 exactly like the power boolean before review-16's N117. A CPU artifact
 discloses its device and the reference backend (it cannot certify the
 CUDA/Triton parity layer, which needs the same runner on a GPU box).
+
+**CUDA/Triton evidence is enforced, not disclosed (review-21).** The parity
+gate's device was previously hard-wired to CPU, so the Triton backend could
+never execute and no artifact could ever carry real kernel-parity evidence.
+The runner now takes `--device auto|cpu|cuda`: `auto` (the default) picks
+CUDA when available, `cuda` refuses to run without a GPU (RuntimeError
+instead of a silent CPU fallback) and refuses to certify without an
+importable Triton backend (a failed gate, never a reference-only skip), and
+`cpu` records a reference-only artifact. On a CUDA run the parity gate
+executes the Triton kernels alongside the reference twin and records
+`backends_tested`, `triton_certified`, `cuda_available` and
+`triton_available`. `validate_followup_design.py` now REJECTS gate-family
+artifacts that lack actual Triton-backend execution evidence or were not
+produced on a CUDA device: a passing CPU reference run certifies the
+reference path only, never the Triton kernels the confirmatory training
+will actually execute.
 
 ## Freeze and reporting rules
 
@@ -351,8 +383,10 @@ CUDA/Triton parity layer, which needs the same runner on a GPU box).
 python validate_followup_design.py followup_design.template.json --verify-registry
 python validate_followup_design.py followup_design.json --require-ready --repo .
 python followup_power_sim.py power_sim_spec.json --seed-sweep 12,16,20,24,32
+# CPU correctness gates + the CUDA/Triton parity certification run — a
+# CPU-only artifact cannot certify the gate family (review-21):
 python followup_gate_runner.py --study-id dynamic-csa-hca-followup-v1 \
-    --out analysis_followup/algorithmic_gates.json
+    --device cuda --out analysis_followup/algorithmic_gates.json
 python followup_doc_panel.py --study-id dynamic-csa-hca-followup-v1 \
     --min-docs 64 --out analysis_followup/doc_panel.json
 python followup_flops_gate.py measure --variant full_rope_flops_matched \

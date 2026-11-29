@@ -476,6 +476,64 @@ rope arms, `mech_selection.py smoke` unchanged, `validate_followup_design.py
 --verify-registry` still reports exactly the eight intentional pre-freeze
 blockers, and `v12_supp.py plan` still admits 48/48 records.
 
+## Review-21 hardening (what changed)
+
+Two defects that both broke the same promise — that follow-up artifacts
+certify what the confirmatory run will actually execute. Zero training,
+zero test-split access, the frozen manifest stays byte-identical,
+`CODE_SEMANTICS` stays `v11.128`:
+
+- **The CUDA/Triton certification path now executes instead of hard-wiring
+  CPU.** `followup_gate_runner.py`'s parity gate built `torch.device('cpu')`
+  unconditionally, so the `if dev.type == 'cuda'` Triton branch was dead
+  code — the Triton kernels could never run and no artifact could ever
+  carry kernel-parity evidence. The runner now takes `--device
+  auto|cpu|cuda`: `auto` (the default) picks CUDA when available; `cuda`
+  raises `RuntimeError` without a GPU (never a silent CPU fallback) and
+  treats a CUDA run without an importable Triton backend as a FAILED gate;
+  `cpu` records a reference-only artifact. A CUDA run executes the Triton
+  kernels alongside the reference twin and records `backends_tested` /
+  `triton_certified` / `cuda_available` / `triton_available` (N133).
+- **CPU artifacts can no longer certify the gate family.**
+  `validate_followup_design.py` used to accept a CPU artifact as long as
+  every per-gate status was `pass`. It now rejects any gate-family
+  artifact without actual Triton-backend execution evidence (`triton` in
+  `backends_tested`, `triton_certified` true) that was produced on a CUDA
+  device — a passing CPU reference run certifies the reference path only,
+  never the Triton kernels the confirmatory training will run (N129
+  extended with per-field tamper checks).
+- **The power simulation now models the four conditions JOINTLY.**
+  `followup_power_sim.py` (schema version 2) declares the four factorial
+  cells jointly — `joint_normal` (condition means + a validated 4x4
+  covariance) or `paired_bootstrap` (whole paired validation rows) —
+  draws ONE paired panel per Monte-Carlo replicate, and derives the three
+  main contrasts and the interaction from that single draw with the
+  pre-registered weights before the Holm replay. The version-1 model
+  simulated the four hypotheses independently, discarding the
+  cross-contrast correlation the paired panel induces; such specs and
+  artifacts are refused fail-closed. The template declares
+  `statistics.power_simulation_model = "joint_four_condition_paired"` and
+  the validator enforces it, deriving the minimum-effect alternatives
+  through the contrast weights (N116/N117 rewritten; N134 locks the
+  property — the same marginals with within-family correlation +0.9 vs
+  -0.9 move min_power from 0.99 to 0.25).
+- **Drive-by (pre-existing, disclosed):** N126's "no segmentation errors"
+  assertion matched the bare substring `segmentation`, which also appears
+  in the hypothesis NAME `attention_family_by_segmentation_interaction`,
+  so review-20's null minimum-effect placeholders had already turned the
+  suite red at the review-20 HEAD (verified on a pristine checkout). The
+  assertion now matches the validator's actual segmentation-control
+  findings.
+
+Verification after the change: `test_review_fixes.py` 435/435 (N133/N134
+added), `audit_gates.py causality` PASS over the seven rope arms,
+`validate_followup_design.py --verify-registry` still reports exactly the
+eight intentional pre-freeze blockers, `followup_gate_runner.py --device
+cpu` writes a passing reference-only artifact, and `--device cuda` raises
+RuntimeError on this GPU-less box exactly as designed. The real
+CUDA/Triton parity numbers still need a GPU box with Triton: this round
+fixed the machinery, not the physics.
+
 ## Repository layout
 
 The repository keeps only **source code, driver scripts and design
