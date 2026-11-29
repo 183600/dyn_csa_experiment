@@ -16,6 +16,7 @@ for _stream in (sys.stdout, sys.stderr):
 import numpy as np
 import torch
 import v8_supp as V8
+import report_provenance as RP
 V = V8.V
 L = V8.L
 REPO = V8.REPO
@@ -498,6 +499,7 @@ def build_report(out='REPORT_v9.md', stats_p='analysis_v9/stats.json'):
     A('| `v9_supp.py` | 本阶段驱动（smoke/phase/analysis/report，可断点续跑） |')
     A('')
     L.atomic_write_text(out, '\n'.join(lines) + '\n')
+    RP.finalize_report(out, study="v9", stats_path=stats_p, repo_root=REPO)
     print(f'[v9 report] wrote {out}')
     return out
 

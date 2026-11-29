@@ -179,10 +179,14 @@ were still reproducible:
   `run_time_state*.json(.k)` ledger the docstring promises, refuses an
   analysis-only bundle (at least one `summary.json`/`run_manifest.json` is
   required), and records the full GPU/driver/TF32/pip-freeze environment.
-  The v7 report ends with an input manifest (per-file SHA-256 + git HEAD) and
-  writes `analysis_v7/report_inputs.json`, so that report is bound to the exact
-  results/analysis batch that produced it; the v10/v11/v12 builders do not yet
-  emit this manifest.
+  The v7 report retains its original input manifest. The v9-v12 builders now use
+  `report_provenance.py` to emit a conservative candidate-input snapshot: per-file
+  SHA-256 for JSON/JSONL artifacts under `results_*/` and `analysis_*/`, source and
+  configuration fingerprints, the final report SHA-256, and Git revision/worktree
+  state. The sidecar is verified with `python report_provenance.py verify
+  analysis_vX/report_inputs.json`. This is an inventory of candidate inputs, not
+  a claim that every listed file was opened by the builder or a substitute for an
+  immutable experiment release.
 - **Crossover scope.** The v10 fit text now states that d is bound to depth
   (128/4L … 512/10L) and that batch/seq/eval grids differ, so the slope is not
   a single-scale-variable estimate; “pre-registered” was corrected to an

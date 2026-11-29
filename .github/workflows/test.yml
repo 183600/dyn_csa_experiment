@@ -1,6 +1,10 @@
 name: CPU tests
 
 on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
   schedule:
     - cron: '17 3 * * *'
@@ -31,5 +35,13 @@ jobs:
         run: python test_review_fixes.py
       - name: Run open-block causality and kernel-reference suite
         run: python test_open_block.py
+      - name: Verify report provenance snapshot and tamper detection
+        run: python test_report_provenance.py
+      - name: Run autoregressive causality audit
+        run: python audit_gates.py causality
+      - name: Run follow-up registry consistency audit
+        run: python validate_followup_design.py followup_design.template.json --verify-registry
+      - name: Run CPU reference algorithmic gates (not CUDA certification)
+        run: python followup_gate_runner.py --design followup_design.template.json --device cpu --out /tmp/algorithmic_gates_cpu.json
       - name: Zero-GPU frozen-plan preflight (no test read)
         run: python v12_supp.py plan

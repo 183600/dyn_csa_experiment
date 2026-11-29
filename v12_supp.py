@@ -65,6 +65,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 import v10_supp as V10
+import report_provenance as RP
 V9 = V10.V9
 V8 = V10.V8
 V = V10.V
@@ -4288,6 +4289,7 @@ def build_report(out='REPORT_v12.md', stats_p='analysis_v12/stats.json'):
     A('| `v12_supp.py` | 本驱动（smoke/phase/analysis/report，可断点续跑） |')
     A('')
     L.atomic_write_text(out, '\n'.join(lines) + '\n')
+    RP.finalize_report(out, study="v12", stats_path=stats_p, repo_root=REPO)
     print(f'[v12 report] wrote {out}')
     return out
 
