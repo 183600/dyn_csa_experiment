@@ -10,8 +10,8 @@ No formal evidence release is bundled in this source snapshot. Every future
 release must add a row here (and should be recorded in `DECISION_LOG.md`):
 
 > **Status note (2026-11-26).** The v12 confirmatory results are RETIRED as a
-> claim basis (owner decision; `DECISION_LOG.md` review 16, design_notes
-> §33.1): no future release row may cite v12 numbers as evidence for
+> claim basis (owner decision, 2026-11-26, recorded in the git history):
+> no future release row may cite v12 numbers as evidence for
 > CSA/HCA/Dynamic effectiveness or equal-compute superiority. Confirmatory
 > evidence can only come from the follow-up protocol
 > (`FOLLOWUP_CONFIRMATORY_PROTOCOL.md`); until that study is run, frozen,
