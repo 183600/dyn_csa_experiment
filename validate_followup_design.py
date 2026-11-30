@@ -209,6 +209,23 @@ def _power_artifact_errors(stats: dict, study_id, seeds, alpha, target_power,
         errors.append(f"power_simulation_artifact min_power {min_power!r} does not clear "
                       f"the declared target power {target_power!r} — increase the seed "
                       f"count or revise the design, do not shrink the target")
+    # The simulated power is itself estimated with Monte-Carlo error.  A
+    # point estimate at/above 0.80 can still have a lower confidence bound
+    # below 0.80, especially with only the minimum 200 replicates.  Require
+    # the conservative lower bound over all four primary hypotheses.
+    mc_lower = _safe_float(payload.get("min_power_ci95_lower"))
+    if (mc_lower is None or
+            (plan_target is not None and mc_lower < plan_target)):
+        errors.append(
+            "power_simulation_artifact min_power_ci95_lower "
+            f"{payload.get('min_power_ci95_lower')!r} does not clear the "
+            f"declared target power {target_power!r}; increase Monte-Carlo "
+            "replicates and/or seed count, then regenerate the artifact")
+    if isinstance(reps, int) and not isinstance(reps, bool) and reps < 5000:
+        errors.append(
+            f"power_simulation_artifact mc_replicates={reps} is below the "
+            "recommended confirmatory-planning floor of 5000; use >=5000 "
+            "replicates before freezing the design")
     # Bind the simulated alternatives to the pre-registered minimum meaningful
     # effects. Otherwise an optimistic power artifact could certify a design
     # using effects smaller than the claim's declared practical threshold.

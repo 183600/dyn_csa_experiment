@@ -376,6 +376,12 @@ def simulate_power(spec, n_seeds=None):
                   'ci95_mc': _wilson(rejects[h], reps),
                   'rejects': int(rejects[h])} for h in hyps}
     min_power = min(powers[h]['power'] for h in hyps)
+    # A point estimate above the target is not enough: Monte-Carlo error can
+    # make a marginal design appear to pass by chance.  Certification uses
+    # the simultaneous conservative floor across the four per-hypothesis
+    # Wilson intervals.  (The intervals are marginal, so this is a
+    # conservative gate, not a familywise confidence statement.)
+    min_power_ci95_lower = min(powers[h]['ci95_mc'][0] for h in hyps)
     analytic = {f'q={q:.2f}': L.signflip_power(n, m, q, alpha)
                 for q in (0.80, 0.85, 0.90, 0.95)}
     # Auditable effect-model record: the declared joint inputs verbatim, the
@@ -415,8 +421,11 @@ def simulate_power(spec, n_seeds=None):
         'power_all_four': n_all / reps,
         'power_any': n_any / reps,
         'min_power': float(min_power),
+        'min_power_ci95_lower': float(min_power_ci95_lower),
         'target_power': target,
-        'meets_target': bool(min_power >= target),
+        # Require the lower Monte-Carlo confidence bound to clear the
+        # pre-registered target, not merely the noisy point estimate.
+        'meets_target': bool(min_power_ci95_lower >= target),
         'analytic_projection_conservative': analytic,
         'seed_sweep': None,
         'recommended_n_seeds': None,

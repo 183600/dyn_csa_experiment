@@ -1,5 +1,21 @@
 # Follow-up confirmatory study: Dynamic CSA / HCA
 
+## Monte-Carlo power certification (hard gate)
+
+The power simulation must use at least 5,000 Monte-Carlo replicates. A
+design passes only when the **lower 95% Wilson confidence bound** for the
+minimum power across all four primary hypotheses is at least the registered
+target power. A point estimate of 0.80 is not sufficient if its Monte-Carlo
+lower bound is below 0.80. Increase the seed count and rerun the simulation
+until this gate passes; do not reduce the target power or alter the minimum
+meaningful effects after looking at held-out test data.
+
+The Wilson intervals are per-hypothesis marginal intervals; taking the
+minimum lower bound is a conservative screening rule, not a simultaneous
+95% familywise confidence interval. Record the full artifact, RNG seed,
+replicate count, per-hypothesis power and intervals in the frozen evidence
+bundle.
+
 ## Additional statistical safeguards (patch)
 
 ### Minimum scientifically meaningful effects

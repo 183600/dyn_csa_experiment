@@ -3960,6 +3960,26 @@ def t_followup_power_sim_contract():
     # (12 seeds, m=4, q=0.80 reproduces the review's 27.5% figure)
     assert abs(huge['analytic_projection_conservative']['q=0.80'] - 0.274877906944) < 1e-9
 
+    # --- the certification gate is the MC lower bound, not the point estimate
+    # (methodology hardening): a marginal design whose point estimate clears
+    # the target but whose Wilson lower bound does not must FAIL the gate —
+    # the point estimate alone is Monte-Carlo noise.  At n=13 the sweep
+    # effect sits exactly in that regime (0.816 point, 0.763 lower bound at
+    # 250 replicates).
+    marginal = PS.simulate_power(_ps_spec(_PS_SWEEP, 0.10, n=13, reps=250))
+    assert marginal['min_power'] >= marginal['target_power'], marginal['min_power']
+    assert marginal['min_power_ci95_lower'] < marginal['target_power'], (
+        marginal['min_power_ci95_lower'])
+    assert marginal['meets_target'] is False, (
+        'a point estimate clearing the target must not certify a design '
+        'whose Monte-Carlo lower bound is below the target')
+    # the recorded bound is the conservative floor over the per-hypothesis
+    # Wilson intervals and never exceeds the point estimate it gates
+    assert abs(marginal['min_power_ci95_lower']
+               - min(marginal['powers'][h]['ci95_mc'][0]
+                     for h in marginal['hypotheses'])) < 1e-12
+    assert marginal['min_power_ci95_lower'] <= marginal['min_power']
+
     # --- the paired bootstrap resamples whole rows -------------------------
     rows = _ps_paired_rows()
     paired = PS.simulate_power(_ps_paired_spec())
@@ -4055,7 +4075,11 @@ def t_followup_validator_binds_power_artifact():
     DECLARE the joint four-condition power model, the artifact's
     effect_model must belong to the joint family, and the pre-registered
     minimum effects bind through the contrast weights (joint_normal means
-    and paired-bootstrap rows alike)."""
+    and paired-bootstrap rows alike).  Methodology hardening: the artifact
+    must clear the target on the CONSERVATIVE Monte-Carlo floor
+    (min_power_ci95_lower, the minimum per-hypothesis Wilson lower bound)
+    and must use at least the 5,000-replicate confirmatory-planning floor
+    — a noisy 250-replicate point estimate certifies nothing."""
     import tempfile
 
     import followup_power_sim as PS
@@ -4082,8 +4106,9 @@ def t_followup_validator_binds_power_artifact():
     assert any('power_simulation_model' in e and 'jointly' in e for e in errs), errs
 
     # a genuine joint-model artifact bound to THIS plan removes the
-    # power-related errors
-    spec = _ps_spec(_PS_HUGE, 0.10, n=len(seeds), reps=250)
+    # power-related errors (5,000 replicates: the confirmatory-planning
+    # floor the validator now enforces)
+    spec = _ps_spec(_PS_HUGE, 0.10, n=len(seeds), reps=5000)
     art = PS.simulate_power(spec)
     assert art['min_power'] >= 0.95
     (tmp / 'power_sim.json').write_text(json.dumps(art), encoding='utf-8')
@@ -4101,6 +4126,9 @@ def t_followup_validator_binds_power_artifact():
             (lambda a: a.__setitem__('tool', 'someone_else.py'), 'tool'),
             (lambda a: a.__setitem__('status', 'invalid_spec'), 'status'),
             (lambda a: a.__setitem__('mc_replicates', 40), 'mc_replicates'),
+            (lambda a: a.__setitem__('mc_replicates', 2000), 'floor of 5000'),
+            (lambda a: a.__setitem__('min_power_ci95_lower', 0.79),
+             'min_power_ci95_lower'),
             (lambda a: a.__setitem__('hypotheses', a['hypotheses'][:3]), 'hypotheses'),
             (lambda a: a['effect_model'].__setitem__('dist', 'normal'),
              'correlated family'),
@@ -4129,7 +4157,7 @@ def t_followup_validator_binds_power_artifact():
                    for e in errs), errs
     small = _ps_spec({'csa_fixed': 0.0, 'csa_dynamic': -0.12,
                       'hca_fixed': 0.35, 'hca_dynamic': 0.7}, 0.10,
-                     n=len(seeds), reps=250)
+                     n=len(seeds), reps=5000)
     (tmp / 'small.json').write_text(json.dumps(PS.simulate_power(small)),
                                     encoding='utf-8')
     p5 = _copy.deepcopy(p4)
@@ -4137,7 +4165,7 @@ def t_followup_validator_binds_power_artifact():
     errs = V.validate(p5, repo=pathlib.Path(REPO), manifest_dir=tmp)
     assert any('does not reach its pre-registered minimum effect' in e
                and 'dynamic_minus_fixed_within_CSA' in e for e in errs), errs
-    paired_art = PS.simulate_power(_ps_paired_spec(n=len(seeds), reps=250))
+    paired_art = PS.simulate_power(_ps_paired_spec(n=len(seeds), reps=5000))
     assert paired_art['status'] == 'ok'
     (tmp / 'paired.json').write_text(json.dumps(paired_art), encoding='utf-8')
     p6 = _copy.deepcopy(p4)
